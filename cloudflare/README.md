@@ -45,6 +45,26 @@ server Go. Untuk klien yang sudah punya payload teks (aplikasi Android), kirim h
 `x-qris-payload: <payload>` agar decode gambar dilewati. Payload selalu divalidasi
 (`ValidateStatic`: CRC, tag wajib, statis, IDR) sebelum disimpan.
 
+## Dashboard
+
+`GET /` menyajikan dashboard (`public/index.html`) dengan dua kolom kredensial:
+
+- **Admin token** — membuka daftar tagihan/notifikasi dan tombol **Rotasi key**.
+- **Merchant API key** — dipakai saat membuat charge.
+
+Setelah charge dibuat, dashboard menampilkan **QR dinamis sebagai SVG** supaya langsung bisa
+dipindai, plus payload teksnya. QR dirender di browser oleh `public/qrcode.min.js` (bundel dari
+paket `qrcode`), bukan lewat layanan pihak ketiga — payload pembayaran tidak pernah dikirim ke
+server lain. Bangun ulang bundel itu bila versi `qrcode` berubah:
+
+```bash
+npm run build:qr
+```
+
+Test `test/unit/dashboard-qr.test.ts` memastikan QR hasil bundel **benar-benar terbaca**: modul
+dari SVG diekstrak, dirasterisasi, lalu di-decode kembali dengan jsQR dan hasilnya harus sama
+dengan payload aslinya.
+
 ## Status deploy
 
 | Item | Nilai |

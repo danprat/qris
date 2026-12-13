@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "build:qr": "node scripts/build-qr-browser.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:e2e": "bash test/e2e/run.sh",
@@ -15,6 +16,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
+    "esbuild": "^0.28.0",
     "pngjs": "^7.0.0",
     "qrcode": "^1.5.4",
     "typescript": "^5.0.0",

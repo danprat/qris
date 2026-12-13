@@ -83,6 +83,12 @@ async function main() {
 
   r = await req('/');
   check('GET / memuat dashboard', r.status === 200 && String(r.body).includes('Buat payment'), r.status);
+  check('dashboard memuat encoder QR lokal', String(r.body).includes('/qrcode.min.js'), r.status);
+  check('dashboard punya blok QR hasil charge', String(r.body).includes('qrbox') && String(r.body).includes('QRCode.toString'), r.status);
+
+  r = await req('/qrcode.min.js');
+  check('GET /qrcode.min.js = 200 javascript', r.status === 200 && /javascript/.test(r.headers.get('content-type') || ''), { status: r.status, ct: r.headers.get('content-type') });
+  check('encoder QR mengekspos toString', String(r.body).includes('toString'), r.status);
 
   r = await req('/docs');
   check('GET /docs = 200 html', r.status === 200 && String(r.body).includes('SwaggerUIBundle'), r.status);
