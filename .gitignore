@@ -6,3 +6,8 @@ cloudflare/.wrangler/
 cloudflare/.dev.vars
 .DS_Store
 cloudflare/dist/
+# Data lokal server Go (jangan pernah di-commit: berisi QRIS & notifikasi pembayaran)
+qris.db
+qris.db-*
+qris-images/
+qris-export.sql
