@@ -67,7 +67,72 @@ spec = spec.replace(
   '                  verified:\n                    type: boolean\n                    description: Nominal cocok persis dengan tagihan pending, dan tagihan itu ditandai lunas\n                  reason:\n                    type: [string, "null"]\n                    description: |\n                      Alasan tidak dicocokkan: `gateway tidak ada di katalog`, `posted_at di luar jendela 10 menit`, atau `nominal tidak ditemukan di notifikasi`.',
 );
 
-// 4. securitySchemes di komponen.
+// 4. Endpoint rotasi API key (tidak ada di server Go — Worker menambahkannya).
+const ROTATE_PATH = `
+  /qris/{id}/rotate-key:
+    post:
+      summary: Rotasi API key merchant
+      description: |
+        Mengganti API key merchant. Key lama **langsung tidak berlaku** dan key baru hanya
+        ditampilkan sekali di respons. Mengunggah ulang QRIS yang sama tidak lagi merotasi key.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          description: Key baru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: integer }
+                  name: { type: string }
+                  api_key: { type: string, example: "qris_…" }
+        "401": { description: ADMIN_TOKEN tidak cocok }
+        "404": { description: Merchant tidak ditemukan }
+`;
+spec = spec.replace('\ncomponents:', `${ROTATE_PATH}\ncomponents:`);
+
+// 5. Parameter scope merchant + field respons pada /notification.
+spec = spec.replace(
+  '        - in: header\n          name: X-Signature',
+  `        - in: header
+          name: X-Signature`,
+);
+spec = spec.replace(
+  '      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [package_name, title, text, posted_at]',
+  `      parameters:
+        - in: query
+          name: merchant_id
+          schema: { type: integer }
+          description: |
+            Membatasi pencocokan ke merchant ini. Tanpa parameter, tagihan pending dari semua
+            merchant ikut dipertimbangkan (FIFO global) — berisiko salah-lunas bila ada lebih
+            dari satu merchant dengan nominal sama.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [package_name, title, text, posted_at]`,
+);
+spec = spec.replace(
+  '                  charge_id:\n                    type: [integer, "null"]\n                    description: Tagihan yang dilunasi notifikasi ini',
+  `                  charge_id:
+                    type: [integer, "null"]
+                    description: Tagihan yang dilunasi notifikasi ini
+                  scoped_merchant_id:
+                    type: [integer, "null"]
+                    description: Merchant yang dipakai membatasi pencocokan (null = global)`,
+);
+
+// 6. securitySchemes di komponen.
 spec = spec.replace('\ncomponents:\n  responses:', `\ncomponents:${SECURITY_SCHEMES}  responses:`);
 
 if (spec === before) {

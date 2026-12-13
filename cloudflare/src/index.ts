@@ -18,9 +18,11 @@ import {
   hashAPIKey,
   insertCharge,
   matchCharge,
+  merchantById,
   merchants as listMerchants,
   notifications as listNotifications,
   prune,
+  rotateMerchantKey,
   saveMerchant,
   saveNotification,
   takenAmounts,
@@ -156,18 +158,35 @@ async function uploadQRIS(r: Request, env: Env): Promise<Response> {
     httpMetadata: { contentType: r.headers.get('content-type') || 'image/png' },
   });
 
+  // Key hanya dibuat untuk merchant BARU. Mengunggah ulang QRIS yang sama (mis. gambar lebih
+  // jelas) tidak lagi merotasi key — dulu itu mematikan integrasi klien tanpa peringatan.
+  // Rotasi key sekarang tindakan eksplisit: POST /qris/{id}/rotate-key.
   const apiKey = newAPIKey();
-  const { id, previousImage } = await saveMerchant(env.DB, {
+  const saved = await saveMerchant(env.DB, {
     name,
     payload,
     imageFile: file,
     apiKeyHash: await hashAPIKey(apiKey),
   });
-  if (previousImage && previousImage !== file) {
+  if (saved.previousImage && saved.previousImage !== file) {
     // Ganti gambar lama supaya R2 tidak menumpuk berkas yatim.
-    await env.QRIS_IMAGES.delete(previousImage).catch(() => {});
+    await env.QRIS_IMAGES.delete(saved.previousImage).catch(() => {});
   }
-  return json({ id, name, image_file: file, payload, api_key: apiKey });
+
+  if (!saved.created) {
+    return json({ id: saved.id, name, image_file: file, payload, api_key: null, key_created: false });
+  }
+  return json({ id: saved.id, name, image_file: file, payload, api_key: apiKey, key_created: true });
+}
+
+/** POST /qris/{id}/rotate-key — tindakan eksplisit untuk mengganti API key merchant. */
+async function rotateKey(id: number, env: Env): Promise<Response> {
+  const merchant = await merchantById(env.DB, id);
+  if (!merchant) return json({ error: 'merchant tidak ditemukan' }, 404);
+  const apiKey = newAPIKey();
+  const ok = await rotateMerchantKey(env.DB, id, await hashAPIKey(apiKey));
+  if (!ok) return json({ error: 'merchant tidak ditemukan' }, 404);
+  return json({ id, name: merchant.name, api_key: apiKey, key_created: true });
 }
 
 async function createCharge(r: Request, env: Env): Promise<Response> {
@@ -257,11 +276,24 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
     }
   }
 
-  let req: { package_name?: string; title?: string; text?: string; posted_at?: number };
+  let req: { package_name?: string; title?: string; text?: string; posted_at?: number; merchant_id?: number };
   try {
     req = JSON.parse(new TextDecoder().decode(raw));
   } catch {
     return fail('body JSON tidak valid');
+  }
+
+  const url = new URL(r.url);
+
+  // Cakupan merchant: ?merchant_id=N (atau field merchant_id di body). Tanpa itu, pencocokan
+  // bersifat global seperti sebelumnya — notifikasi tidak membawa identitas merchant, jadi dengan
+  // lebih dari satu merchant bernominal sama, pembayaran bisa melunasi tagihan yang salah.
+  const rawScope = url.searchParams.get('merchant_id') ?? req.merchant_id;
+  let scopedMerchant: number | null = null;
+  if (rawScope !== null && rawScope !== undefined && String(rawScope).trim() !== '') {
+    const n = Number(rawScope);
+    if (!Number.isInteger(n) || n <= 0) return json({ error: 'merchant_id tidak valid' }, 400);
+    scopedMerchant = n;
   }
 
   const res: Record<string, unknown> = {
@@ -272,11 +304,19 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
     charge_id: null,
     verified: false,
     gateway: null,
+    scoped_merchant_id: scopedMerchant,
     reason: null,
   };
 
   const now = Date.now();
-  const postedAt = Number.isFinite(req.posted_at) ? Number(req.posted_at) : now;
+
+  // `posted_at` WAJIB berupa angka yang bisa dibaca. Dulu field yang hilang atau bertipe string
+  // diam-diam diganti `now`, sehingga jendela 10 menit di bawah tak pernah berlaku dan notifikasi
+  // basi (antrean outbox berhari-hari) tetap bisa melunasi tagihan.
+  const postedAt = Number(req.posted_at);
+  const postedValid =
+    req.posted_at !== undefined && req.posted_at !== null && Number.isFinite(postedAt) && postedAt > 0;
+
   let amount: number | null = null;
   let chargeID: number | null = null;
 
@@ -291,6 +331,8 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
   // melunasi tagihan pending yang nominalnya kebetulan sama.
   if (!own) {
     res.reason = 'gateway tidak ada di katalog';
+  } else if (!postedValid) {
+    res.reason = 'posted_at tidak valid (harus epoch milidetik)';
   } else if (postedAt < now - MAX_NOTE_AGE_MS || postedAt > now + MAX_NOTE_FUTURE_MS) {
     // Antrean lama di HP (outbox Room) bisa ter-flush berhari-hari kemudian. Tanpa jendela waktu,
     // notifikasi basi bisa melunasi tagihan yang baru dibuat — uang belum tentu masuk.
@@ -306,7 +348,7 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
     res.matched = true;
     res.amount = amount;
     await expireDue(env.DB, now);
-    chargeID = await matchCharge(env.DB, amount, now);
+    chargeID = await matchCharge(env.DB, amount, now, scopedMerchant);
     if (chargeID !== null) {
       res.charge_id = chargeID;
       res.verified = true;
@@ -317,7 +359,7 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
     package_name: req.package_name ?? '',
     title: req.title ?? '',
     text: req.text ?? '',
-    posted_at: postedAt,
+    posted_at: postedValid ? postedAt : now,
     amount,
     charge_id: chargeID,
     received_at: now,
@@ -418,6 +460,14 @@ export default {
         const denied = requireAdmin(r, env);
         if (denied) return denied;
         return json({ merchants: await listMerchants(env.DB) });
+      }
+      // Rotasi API key merchant — tindakan eksplisit, key lama langsung mati.
+      if (p.startsWith('/qris/') && p.endsWith('/rotate-key') && method === 'POST') {
+        const denied = requireAdmin(r, env);
+        if (denied) return denied;
+        const id = Number(p.slice('/qris/'.length, -'/rotate-key'.length));
+        if (!Number.isInteger(id) || id <= 0) throw new Error('id merchant tidak valid');
+        return await rotateKey(id, env);
       }
 
       if (p.startsWith('/qris-images/') && method === 'GET') {

@@ -21,7 +21,7 @@ CPU besar dijaga header `x-admin-token` (atau `Authorization: Bearer <ADMIN_TOKE
 
 | Wajib `ADMIN_TOKEN` | Tetap publik |
 |---|---|
-| `GET /qris`, `POST /qris` | `GET /health`, `GET /gateways`, `GET /docs`, `GET /openapi.yaml` |
+| `GET /qris`, `POST /qris`, `POST /qris/{id}/rotate-key` | `GET /health`, `GET /gateways`, `GET /docs`, `GET /openapi.yaml` |
 | `GET /charges`, `GET /charges/{id}` | `POST /to-dynamic`, `POST /validate`, `POST /merchant` |
 | `GET /notifications` | `POST /notification` (dijaga HMAC `X-Signature`) |
 | `POST /decode` | `POST /parse` mode katalog (`package_name`/`text`) |
@@ -156,6 +156,15 @@ npx wrangler d1 execute qris --remote --file ../qris-export.sql
 | Jendela `posted_at` notifikasi | 10 menit ke belakang, 5 menit ke depan |
 | Retensi | notifikasi 30 hari, tagihan non-pending 90 hari |
 
+## API key merchant
+
+- Dibuat **sekali** saat merchant baru diunggah (`POST /qris`); hanya hash SHA-256 yang disimpan,
+  jadi nilainya tidak bisa dibaca ulang dari server.
+- Dipakai klien hanya untuk `POST /charges` (`Authorization: Bearer qris_…`).
+- **Unggah ulang QRIS yang sama tidak merotasi key** — hanya nama + gambar yang diperbarui.
+- Rotasi eksplisit: `POST /qris/{id}/rotate-key` (butuh `ADMIN_TOKEN`). Key lama langsung mati,
+  key baru ditampilkan sekali di respons. Tombol **Rotasi key** tersedia di dashboard.
+
 Dua penjagaan integritas pembayaran yang wajib diketahui:
 
 1. **Package di luar katalog tidak dicocokkan.** Dulu notifikasi dari paket apa pun diparse dengan
@@ -167,6 +176,24 @@ Dua penjagaan integritas pembayaran yang wajib diketahui:
    notifikasi lama bisa melunasi tagihan baru.
 
 Keduanya tetap dijawab `200` supaya aplikasi tidak mengirim ulang selamanya; lihat field `reason`.
+
+3. **`posted_at` wajib berupa epoch milidetik yang valid.** Field yang hilang atau bukan angka
+   dijawab `200` dengan `reason: "posted_at tidak valid (harus epoch milidetik)"` dan **tidak**
+   dicocokkan. Dulu field yang hilang diam-diam diganti `now`, sehingga jendela 10 menit di atas
+   tidak pernah berlaku — notifikasi basi tetap bisa melunasi tagihan.
+
+### Scope merchant (bila lebih dari satu merchant)
+
+Notifikasi pembayaran tidak membawa identitas merchant, jadi default-nya pencocokan bersifat
+global (FIFO): tagihan pending **tertua** dengan nominal sama yang dilunasi. Itu bisa salah bila
+ada lebih dari satu merchant. Batasi dengan query param pada URL endpoint listener:
+
+```
+https://<worker>.workers.dev/notification?merchant_id=3
+```
+
+Respons memuat `scoped_merchant_id` supaya mudah diverifikasi. Tanpa parameter, perilaku lama
+tetap berlaku (aman untuk deployment satu merchant).
 
 ## Catatan operasional
 

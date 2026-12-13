@@ -3,9 +3,9 @@
 //   BASE_URL=https://<worker>.workers.dev \
 //   NOTIFICATION_SECRET=<secret> ADMIN_TOKEN=<token> node test/e2e/prod-smoke.mjs
 //
-// Membuat satu merchant + beberapa charge + notifikasi bertanda tangan, memverifikasi
-// pembayaran tercocokkan, memastikan penjagaan keamanan aktif, lalu mencetak perintah
-// pembersihan data uji.
+// Alur: merchant baru → unggah ulang (key harus tetap) → charge → rotasi key → notifikasi
+// bertanda tangan (termasuk uji anti-bypass & scope merchant) → tagihan paid.
+// Di akhir dicetak perintah pembersihan data uji.
 
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
@@ -52,12 +52,23 @@ const postJSON = (p, obj, headers = {}) =>
   req(p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(obj) });
 const adminPost = (p, obj, headers = {}) => postJSON(p, obj, { ...A, ...headers });
 
-const notify = (payload, signed = true) => {
+const notify = (payload, { signed = true, merchantId = null } = {}) => {
   const body = JSON.stringify(payload);
   const headers = { 'content-type': 'application/json' };
   if (signed) headers['X-Signature'] = crypto.createHmac('sha256', SECRET).update(body).digest('hex');
-  return req('/notification', { method: 'POST', headers, body });
+  const path = merchantId === null ? '/notification' : `/notification?merchant_id=${merchantId}`;
+  return req(path, { method: 'POST', headers, body });
 };
+
+const note = (amount, extra = {}) => ({
+  package_name: 'id.dana',
+  title: 'Pembayaran Masuk',
+  text: `Rp${amount.toLocaleString('id-ID')} diterima DANA Bisnis.`,
+  posted_at: Date.now(),
+  ...extra,
+});
+
+const STARTED_AT = Date.now();
 
 async function main() {
   console.log(`\n== prod smoke ${BASE} ==\n`);
@@ -70,7 +81,7 @@ async function main() {
   r = await req('/docs');
   check('GET /docs Swagger UI', r.status === 200 && String(r.body).includes('SwaggerUIBundle'), r.status);
   r = await req('/openapi.yaml');
-  check('GET /openapi.yaml', r.status === 200 && String(r.body).includes('AdminToken'), r.status);
+  check('GET /openapi.yaml memuat rotate-key', r.status === 200 && String(r.body).includes('rotate-key'), r.status);
   r = await req('/gateways');
   check('GET /gateways katalog', r.status === 200 && r.body.some((g) => g.key === 'dana'), r.status);
   r = await postJSON('/validate', { payload: STATIC });
@@ -96,7 +107,6 @@ async function main() {
   console.log('\nfungsional dengan admin');
   r = await admin('/charges?limit=1');
   check('GET /charges dengan admin = 200', r.status === 200, r.status);
-
   r = await adminPost('/parse', { package_name: 'id.dana', text: 'Rp50.137 diterima DANA Bisnis.' });
   check('POST /parse mode katalog', r.body.amount === 50137 && r.body.gateway?.key === 'dana', r.body);
 
@@ -108,40 +118,63 @@ async function main() {
   r = await admin('/decode', { method: 'POST', headers: { 'content-type': 'image/jpeg' }, body: big });
   check('JPEG besar ditolak rapi, bukan Error 1102', r.status === 400 && /terlalu besar/.test(r.body.error), r.body);
 
+  console.log('\nmerchant + API key');
   r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png' }, body: png });
   const merchantId = r.body.id;
   const apiKey = r.body.api_key;
+  check('POST /qris (D1 + R2) memberi API key sekali', r.status === 200 && /^qris_[0-9a-f]{64}$/.test(apiKey || ''), r.body);
   const imageFile = r.body.image_file;
-  check('POST /qris (D1 + R2)', r.status === 200 && /^qris_[0-9a-f]{64}$/.test(apiKey || ''), r.body);
 
   r = await req(`/qris-images/${imageFile}`);
   check('GET /qris-images (R2)', r.status === 200 && r.headers.get('content-type')?.startsWith('image/png'), r.status);
 
-  r = await postJSON('/charges', { amount: 50000 }, { authorization: `Bearer ${apiKey}` });
-  const charge = r.body;
-  check('POST /charges', r.status === 200 && charge.status === 'pending', r.body);
+  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png' }, body: png });
+  check('unggah ulang TIDAK merotasi key', r.status === 200 && r.body.id === merchantId && r.body.api_key === null && r.body.key_created === false, r.body);
 
-  r = await postJSON('/charges', { amount: 1_000_000_000_001 }, { authorization: `Bearer ${apiKey}` });
+  r = await postJSON('/charges', { amount: 50000 }, { authorization: `Bearer ${apiKey}` });
+  check('API key lama tetap berlaku setelah unggah ulang', r.status === 200 && r.body.status === 'pending', r.body);
+
+  r = await req(`/qris/${merchantId}/rotate-key`, { method: 'POST' });
+  check('rotate-key tanpa admin = 401', r.status === 401, r.status);
+  r = await admin('/qris/999999/rotate-key', { method: 'POST' });
+  check('rotate-key merchant asing = 404', r.status === 404, r.body);
+  r = await admin(`/qris/${merchantId}/rotate-key`, { method: 'POST' });
+  const rotatedKey = r.body.api_key;
+  check('rotate-key menghasilkan key baru', r.status === 200 && /^qris_[0-9a-f]{64}$/.test(rotatedKey || ''), r.body);
+  r = await postJSON('/charges', { amount: 51000 }, { authorization: `Bearer ${apiKey}` });
+  check('key lama mati setelah rotasi', r.status === 401, r.body);
+
+  r = await postJSON('/charges', { amount: 51000 }, { authorization: `Bearer ${rotatedKey}` });
+  const charge = r.body;
+  check('key baru berlaku', r.status === 200 && charge.status === 'pending', r.body);
+
+  console.log('\nbatas input');
+  r = await postJSON('/charges', { amount: 1_000_000_000_001 }, { authorization: `Bearer ${rotatedKey}` });
   check('amount > Rp 1 triliun ditolak', r.status === 400, r.body);
-  r = await postJSON('/charges', { amount: 1000, expires_in_seconds: 86_401 }, { authorization: `Bearer ${apiKey}` });
+  r = await postJSON('/charges', { amount: 1000, expires_in_seconds: 86_401 }, { authorization: `Bearer ${rotatedKey}` });
   check('TTL > 24 jam ditolak', r.status === 400, r.body);
 
-  r = await admin(`/charges/${charge.id}`);
-  check('GET /charges/{id} pending', r.body.status === 'pending', r.body);
-
-  console.log('\nnotifikasi');
-  r = await notify({ package_name: 'id.dana', title: 'Pembayaran Masuk', text: `Rp${charge.amount.toLocaleString('id-ID')} diterima DANA Bisnis.`, posted_at: Date.now() }, false);
-  check('POST /notification tanpa tanda tangan = 401', r.status === 401, r.status);
+  console.log('\nnotifikasi: penjagaan + scope');
+  r = await notify(note(charge.amount), { signed: false });
+  check('tanpa tanda tangan = 401', r.status === 401, r.status);
 
   r = await notify({ package_name: 'com.contoh.asing', title: 'x', text: `Rp${charge.amount.toLocaleString('id-ID')} berhasil`, posted_at: Date.now() });
   check('package di luar katalog tidak dicocokkan', r.body.verified === false && r.body.reason === 'gateway tidak ada di katalog', r.body);
-  r = await notify({ package_name: 'id.dana', title: 'x', text: `Rp${charge.amount.toLocaleString('id-ID')} diterima DANA Bisnis.`, posted_at: Date.now() - 30 * 24 * 3600 * 1000 });
-  check('posted_at basi tidak dicocokkan', r.body.verified === false && /posted_at/.test(r.body.reason), r.body);
-  r = await admin(`/charges/${charge.id}`);
-  check('tagihan masih pending setelah dua percobaan di atas', r.body.status === 'pending', r.body.status);
 
-  r = await notify({ package_name: 'id.dana', title: 'Pembayaran Masuk', text: `Rp${charge.amount.toLocaleString('id-ID')} diterima DANA Bisnis.`, posted_at: Date.now() });
-  check('POST /notification HMAC sah', r.status === 200 && r.body.verified === true && r.body.charge_id === charge.id, r.body);
+  const missingPosted = note(charge.amount);
+  delete missingPosted.posted_at;
+  r = await notify(missingPosted);
+  check('posted_at hilang tidak dicocokkan', r.body.verified === false && /posted_at tidak valid/.test(r.body.reason), r.body);
+
+  r = await notify(note(charge.amount, { posted_at: Date.now() - 30 * 24 * 3600 * 1000 }));
+  check('posted_at basi tidak dicocokkan', r.body.verified === false && /posted_at/.test(r.body.reason), r.body);
+
+  r = await admin(`/charges/${charge.id}`);
+  check('tagihan masih pending setelah 3 percobaan di atas', r.body.status === 'pending', r.body.status);
+
+  r = await notify(note(charge.amount), { merchantId });
+  check('notifikasi ter-scope melaporkan scoped_merchant_id', r.body.scoped_merchant_id === merchantId, r.body);
+  check('POST /notification HMAC sah melunasi tagihan', r.status === 200 && r.body.verified === true && r.body.charge_id === charge.id, r.body);
 
   r = await admin(`/charges/${charge.id}`);
   check('tagihan jadi paid', r.body.status === 'paid', r.body.status);
@@ -152,7 +185,7 @@ async function main() {
   console.log(`\n== ${pass} lolos, ${failures.length} gagal ==`);
   console.log(`\nbersihkan data uji (jalankan dari cloudflare/):`);
   console.log(
-    `  npx wrangler d1 execute qris --remote --command "DELETE FROM notification WHERE charge_id IN (SELECT id FROM charge WHERE merchant_id=${merchantId}); DELETE FROM charge WHERE merchant_id=${merchantId}; DELETE FROM merchant WHERE id=${merchantId}; DELETE FROM rate_hit;"`,
+    `  npx wrangler d1 execute qris --remote --command "DELETE FROM notification WHERE received_at >= ${STARTED_AT}; DELETE FROM charge WHERE merchant_id=${merchantId}; DELETE FROM merchant WHERE id=${merchantId}; DELETE FROM rate_hit;"`,
   );
   console.log(`  npx wrangler r2 object delete "qris-images/${imageFile}" --remote`);
 

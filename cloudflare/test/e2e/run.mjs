@@ -50,11 +50,12 @@ const adminPostJSON = (path, obj, headers = {}) => postJSON(path, obj, { ...ADMI
 
 const sign = (body) => crypto.createHmac('sha256', SECRET).update(body).digest('hex');
 
-const notify = (payload, { signed = true } = {}) => {
+const notify = (payload, { signed = true, merchantId = null } = {}) => {
   const body = JSON.stringify(payload);
   const headers = { 'content-type': 'application/json' };
   if (signed) headers['X-Signature'] = sign(body);
-  return req('/notification', { method: 'POST', headers, body });
+  const path = merchantId === null ? '/notification' : `/notification?merchant_id=${merchantId}`;
+  return req(path, { method: 'POST', headers, body });
 };
 
 function crc16(s) {
@@ -171,16 +172,20 @@ async function main() {
   r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png', 'x-qris-payload': STATIC }, body: Buffer.from('placeholder') });
   check('POST /qris dengan header x-qris-payload tidak perlu decode', r.status === 200 && r.body.payload === STATIC, r.body);
 
-  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png', 'x-qris-payload': STATIC.replace('5909TOKO', '5909ROKO') }, body: Buffer.from('placeholder') });
-  check('POST /qris menolak payload CRC rusak', r.status === 400 && r.body.error === 'QRIS tidak valid (checksum)', r.body);
-
-  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png' }, body: png });
+  // Merchant baru dibuat di sini: API key hanya dikembalikan sekali.
   const apiKey = r.body.api_key;
   const merchantId = r.body.id;
   check('POST /qris menyimpan merchant + API key', r.status === 200 && /^qris_[0-9a-f]{64}$/.test(apiKey || ''), r.body);
   check('POST /qris mengisi nama merchant', r.body.name === 'TOKO DEMO', r.body.name);
 
+  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png', 'x-qris-payload': STATIC.replace('5909TOKO', '5909ROKO') }, body: Buffer.from('placeholder') });
+  check('POST /qris menolak payload CRC rusak', r.status === 400 && r.body.error === 'QRIS tidak valid (checksum)', r.body);
+
+  // Unggah ulang dengan gambar asli: key dipertahankan, gambar diganti.
+  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png' }, body: png });
   const imageFile = r.body.image_file;
+  check('POST /qris ulang memakai baris merchant yang sama', r.body.id === merchantId && r.body.key_created === false, { id: r.body.id, created: r.body.key_created });
+  check('POST /qris ulang TIDAK mengembalikan API key baru', r.body.api_key === null, r.body.api_key);
   r = await req(`/qris-images/${imageFile}`);
   check('GET /qris-images/<file> menyajikan gambar dari R2', r.status === 200 && r.headers.get('content-type')?.startsWith('image/png'), r.status);
 
@@ -190,11 +195,20 @@ async function main() {
   r = await admin('/qris');
   check('GET /qris mendaftar merchant', r.body.merchants.length === 1 && r.body.merchants[0].id === merchantId, r.body);
 
-  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png' }, body: png });
-  check('POST /qris ulang memakai baris merchant yang sama (upsert)', r.body.id === merchantId && r.body.api_key !== apiKey, { id: r.body.id });
-  const apiKey2 = r.body.api_key;
+  // --- rotasi key eksplisit ---
+  r = await req(`/qris/${merchantId}/rotate-key`, { method: 'POST' });
+  check('POST /qris/{id}/rotate-key tanpa admin = 401', r.status === 401, r.status);
+  r = await admin('/qris/999999/rotate-key', { method: 'POST' });
+  check('POST /qris/{id}/rotate-key merchant asing = 404', r.status === 404, r.body);
+  r = await admin(`/qris/${merchantId}/rotate-key`, { method: 'POST' });
+  const rotatedKey = r.body.api_key;
+  check('POST /qris/{id}/rotate-key menghasilkan key baru', r.status === 200 && /^qris_[0-9a-f]{64}$/.test(rotatedKey || ''), r.body);
   r = await postJSON('/charges', { amount: 50000 }, { authorization: `Bearer ${apiKey}` });
-  check('API key lama mati setelah unggah ulang', r.status === 401 && r.body.error === 'API key tidak valid', r.body);
+  check('API key lama mati setelah rotasi', r.status === 401 && r.body.error === 'API key tidak valid', r.body);
+  r = await postJSON('/charges', { amount: 50000 }, { authorization: `Bearer ${rotatedKey}` });
+  check('API key hasil rotasi berlaku', r.status === 200 && r.body.status === 'pending', r.status);
+  // Kembalikan ke key yang dipakai sisa test (key hasil rotasi).
+  const apiKeyAktif = rotatedKey;
 
   console.log('\ncharge');
   r = await postJSON('/charges', { amount: 50000 });
@@ -203,7 +217,7 @@ async function main() {
   r = await postJSON('/charges', { amount: 50000 }, { authorization: 'Bearer qris_salah' });
   check('POST /charges API key salah = 401', r.status === 401 && r.body.error === 'API key tidak valid', r.body);
 
-  r = await postJSON('/charges', { amount: 50000 }, { authorization: `Bearer ${apiKey2}` });
+  r = await postJSON('/charges', { amount: 50000 }, { authorization: `Bearer ${apiKeyAktif}` });
   const charge = r.body;
   check('POST /charges membuat tagihan', r.status === 200 && charge.status === 'pending', r.body);
   check('nominal = base + kode unik', charge.amount === charge.base_amount + charge.unique_code, charge);
@@ -225,11 +239,11 @@ async function main() {
   check('GET /charges mendaftar tagihan', r.body.charges.length >= 1, r.body.charges?.length);
 
   console.log('\nbatas input charge');
-  r = await postJSON('/charges', { amount: 1_000_000_000_001 }, { authorization: `Bearer ${apiKey2}` });
+  r = await postJSON('/charges', { amount: 1_000_000_000_001 }, { authorization: `Bearer ${apiKeyAktif}` });
   check('amount > Rp 1 triliun ditolak', r.status === 400 && /melebihi batas/.test(r.body.error), r.body);
-  r = await postJSON('/charges', { amount: 1000, expires_in_seconds: 86_401 }, { authorization: `Bearer ${apiKey2}` });
+  r = await postJSON('/charges', { amount: 1000, expires_in_seconds: 86_401 }, { authorization: `Bearer ${apiKeyAktif}` });
   check('TTL > 24 jam ditolak', r.status === 400 && /masa berlaku/.test(r.body.error), r.body);
-  r = await postJSON('/charges', { amount: 1000, unique_max: 99_999 }, { authorization: `Bearer ${apiKey2}` });
+  r = await postJSON('/charges', { amount: 1000, unique_max: 99_999 }, { authorization: `Bearer ${apiKeyAktif}` });
   check('rentang kode unik di luar batas ditolak', r.status === 400 && /kode unik/.test(r.body.error), r.body);
 
   console.log('\nnotifikasi + verifikasi pembayaran');
@@ -267,7 +281,7 @@ async function main() {
 
   console.log('\npenjagaan notifikasi (integritas pembayaran)');
   // Package di luar katalog tidak boleh melunasi tagihan, walau nominalnya persis sama.
-  r = await postJSON('/charges', { amount: 31000 }, { authorization: `Bearer ${apiKey2}` });
+  r = await postJSON('/charges', { amount: 31000 }, { authorization: `Bearer ${apiKeyAktif}` });
   const foreignTarget = r.body;
   r = await notify({
     package_name: 'com.contoh.asing',
@@ -298,8 +312,35 @@ async function main() {
   });
   check('posted_at 1 jam ke depan tidak dicocokkan', r.body.verified === false, r.body);
 
+  console.log('\nvalidasi posted_at (anti-bypass)');
+  r = await notify({
+    package_name: 'id.dana',
+    title: 'Pembayaran Masuk',
+    text: `Rp${rupiah(foreignTarget.amount)} diterima DANA Bisnis.`,
+  });
+  check('posted_at hilang tidak dicocokkan', r.body.verified === false && /posted_at tidak valid/.test(r.body.reason), r.body);
+  r = await admin(`/charges/${foreignTarget.id}`);
+  check('tagihan tetap pending saat posted_at hilang', r.body.status === 'pending', r.body.status);
+
+  r = await notify({
+    package_name: 'id.dana',
+    title: 'Pembayaran Masuk',
+    text: `Rp${rupiah(foreignTarget.amount)} diterima DANA Bisnis.`,
+    posted_at: 'kemarin',
+  });
+  check('posted_at bukan angka tidak dicocokkan', r.body.verified === false && /posted_at tidak valid/.test(r.body.reason), r.body);
+
+  // Angka dalam bentuk string tetap diterima (di-coerce), dan jendela waktunya tetap berlaku.
+  r = await notify({
+    package_name: 'id.dana',
+    title: 'Pembayaran Masuk',
+    text: `Rp${rupiah(foreignTarget.amount)} diterima DANA Bisnis.`,
+    posted_at: String(Date.now()),
+  });
+  check('posted_at sebagai string angka valid tetap dicocokkan', r.body.verified === true && r.body.charge_id === foreignTarget.id, r.body);
+
   console.log('\nkedaluwarsa');
-  r = await postJSON('/charges', { amount: 70000, expires_in_seconds: 1 }, { authorization: `Bearer ${apiKey2}` });
+  r = await postJSON('/charges', { amount: 70000, expires_in_seconds: 1 }, { authorization: `Bearer ${apiKeyAktif}` });
   const shortLived = r.body;
   check('tagihan ber-TTL 1 detik dibuat', r.status === 200 && shortLived.expires_at - shortLived.created_at === 1000, shortLived);
   await new Promise((res) => setTimeout(res, 1500));
@@ -346,6 +387,43 @@ async function main() {
   const finalAmounts = made.map((c) => c.amount);
   check('batas 5 pending per nominal tetap dipegang saat paralel', made.length === 5 && capped.length === 3, { dibuat: made.length, ditolak: capped.length });
   check('tidak ada nominal pending kembar', new Set(finalAmounts).size === finalAmounts.length, finalAmounts);
+
+  console.log('\nscope merchant (anti salah-lunas antar merchant)');
+  const pngD = await QRCode.toBuffer(staticWithName('TOKO DELTA'), { type: 'png', margin: 2, width: 480 });
+  r = await admin('/qris', { method: 'POST', headers: { 'content-type': 'image/png' }, body: pngD });
+  const merchantD = r.body.id;
+  const apiKeyD = r.body.api_key;
+  check('merchant keempat dibuat', r.status === 200 && r.body.name === 'TOKO DELTA', r.body);
+
+  // Nominal identik di dua merchant: kode unik dikunci supaya pasti kembar.
+  r = await postJSON('/charges', { amount: 55000, unique_min: 555, unique_max: 555 }, { authorization: `Bearer ${apiKeyC}` });
+  const chargeC = r.body;
+  r = await postJSON('/charges', { amount: 55000, unique_min: 555, unique_max: 555 }, { authorization: `Bearer ${apiKeyD}` });
+  const chargeD = r.body;
+  check('dua merchant punya charge bernominal identik', chargeC.amount === chargeD.amount && chargeC.status === 'pending' && chargeD.status === 'pending', { c: chargeC.amount, d: chargeD.amount });
+
+  // Notifikasi hanya untuk merchant D. Tanpa scope, yang dilunasi selalu yang paling lama (C).
+  r = await notify(
+    { package_name: 'id.dana', title: 'Pembayaran Masuk', text: `Rp${rupiah(chargeD.amount)} diterima DANA Bisnis.`, posted_at: Date.now() },
+    { merchantId: merchantD },
+  );
+  check('notifikasi ter-scope melaporkan scoped_merchant_id', r.body.scoped_merchant_id === merchantD, r.body);
+  check('notifikasi ter-scope melunasi charge merchant yang benar', r.body.verified === true && r.body.charge_id === chargeD.id, r.body);
+  r = await admin(`/charges/${chargeD.id}`);
+  check('charge merchant D menjadi paid', r.body.status === 'paid', r.body.status);
+  r = await admin(`/charges/${chargeC.id}`);
+  check('charge merchant C tetap pending (tidak salah-lunas)', r.body.status === 'pending', r.body.status);
+
+  r = await notify(
+    { package_name: 'id.dana', title: 'Pembayaran Masuk', text: `Rp${rupiah(chargeC.amount)} diterima DANA Bisnis.`, posted_at: Date.now() },
+  );
+  check('tanpa scope, notifikasi tetap mencocokkan (perilaku lama)', r.body.verified === true && r.body.charge_id === chargeC.id, r.body);
+
+  r = await notify(
+    { package_name: 'id.dana', title: 'x', text: 'Rp1 diterima', posted_at: Date.now() },
+    { merchantId: 'abc' },
+  );
+  check('merchant_id tidak valid = 400', r.status === 400 && /merchant_id tidak valid/.test(r.body.error), r.body);
 
   console.log('\ncron');
   const cronRes = await fetch(`${BASE}/cdn-cgi/handler/scheduled`, { method: 'POST' }).catch((e) => ({ status: 0, err: e.message }));

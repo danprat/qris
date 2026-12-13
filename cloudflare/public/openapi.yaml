@@ -292,6 +292,14 @@ paths:
           name: X-Signature
           schema: { type: string }
           description: HMAC-SHA256 hex atas body. Wajib bila server dijalankan dengan `-secret`.
+      parameters:
+        - in: query
+          name: merchant_id
+          schema: { type: integer }
+          description: |
+            Membatasi pencocokan ke merchant ini. Tanpa parameter, tagihan pending dari semua
+            merchant ikut dipertimbangkan (FIFO global) — berisiko salah-lunas bila ada lebih
+            dari satu merchant dengan nominal sama.
       requestBody:
         required: true
         content:
@@ -332,6 +340,9 @@ paths:
                   charge_id:
                     type: [integer, "null"]
                     description: Tagihan yang dilunasi notifikasi ini
+                  scoped_merchant_id:
+                    type: [integer, "null"]
+                    description: Merchant yang dipakai membatasi pencocokan (null = global)
         "401":
           description: Tanda tangan tidak cocok
           content:
@@ -406,6 +417,33 @@ paths:
                   amount: { type: integer, format: int64, example: 50137 }
         "400":
           $ref: "#/components/responses/BadRequest"
+
+  /qris/{id}/rotate-key:
+    post:
+      summary: Rotasi API key merchant
+      description: |
+        Mengganti API key merchant. Key lama **langsung tidak berlaku** dan key baru hanya
+        ditampilkan sekali di respons. Mengunggah ulang QRIS yang sama tidak lagi merotasi key.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          description: Key baru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: integer }
+                  name: { type: string }
+                  api_key: { type: string, example: "qris_…" }
+        "401": { description: ADMIN_TOKEN tidak cocok }
+        "404": { description: Merchant tidak ditemukan }
 
 components:
   securitySchemes:

@@ -56,26 +56,59 @@ export async function authenticateMerchant(db: D1Database, key: string): Promise
  * SaveMerchant menyimpan QRIS statis. Payload unik: mengunggah ulang QRIS yang sama
  * memperbarui baris lama (nama, gambar, API key) dan mengembalikan id yang sama.
  */
+/**
+ * SaveMerchant menyimpan QRIS statis. Payload unik: mengunggah ulang QRIS yang sama hanya
+ * memperbarui nama + gambar, dan **mempertahankan API key** yang sudah ada.
+ *
+ * Dulu unggah ulang ikut merotasi `api_key_hash`, sehingga salah klik di dashboard langsung
+ * mematikan integrasi klien tanpa peringatan. Rotasi sekarang hanya lewat tindakan eksplisit
+ * (`rotateMerchantKey`).
+ */
 export async function saveMerchant(
   db: D1Database,
   m: { name: string; payload: string; imageFile: string; apiKeyHash: string },
-): Promise<{ id: number; previousImage: string | null }> {
-  const now = Date.now();
-  const previous = await db
+): Promise<{ id: number; created: boolean; previousImage: string | null }> {
+  const existing = await db
     .prepare('SELECT id, image_file FROM merchant WHERE payload = ?')
     .bind(m.payload)
     .first<{ id: number; image_file: string }>();
-  await db
-    .prepare(
-      `INSERT INTO merchant (name, payload, image_file, api_key_hash, created_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(payload) DO UPDATE SET name = excluded.name, image_file = excluded.image_file,
-         api_key_hash = excluded.api_key_hash`,
-    )
-    .bind(m.name, m.payload, m.imageFile, m.apiKeyHash, now)
-    .run();
-  if (previous) return { id: previous.id, previousImage: previous.image_file };
-  const row = await db.prepare('SELECT id FROM merchant WHERE payload = ?').bind(m.payload).first<{ id: number }>();
-  return { id: row?.id ?? 0, previousImage: null };
+
+  if (existing) {
+    await db
+      .prepare('UPDATE merchant SET name = ?, image_file = ? WHERE id = ?')
+      .bind(m.name, m.imageFile, existing.id)
+      .run();
+    return { id: existing.id, created: false, previousImage: existing.image_file };
+  }
+
+  try {
+    const res = await db
+      .prepare('INSERT INTO merchant (name, payload, image_file, api_key_hash, created_at) VALUES (?, ?, ?, ?, ?)')
+      .bind(m.name, m.payload, m.imageFile, m.apiKeyHash, Date.now())
+      .run();
+    return { id: Number(res.meta.last_row_id ?? 0), created: true, previousImage: null };
+  } catch (err) {
+    // Balapan: request lain menyisipkan payload yang sama lebih dulu → perlakukan sebagai update.
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes('UNIQUE constraint failed')) throw err;
+    const row = await db.prepare('SELECT id FROM merchant WHERE payload = ?').bind(m.payload).first<{ id: number }>();
+    if (!row) throw err;
+    await db.prepare('UPDATE merchant SET name = ?, image_file = ? WHERE id = ?').bind(m.name, m.imageFile, row.id).run();
+    return { id: row.id, created: false, previousImage: null };
+  }
+}
+
+/** Rotasi API key merchant. Key lama mati seketika; hanya hash yang disimpan. */
+export async function rotateMerchantKey(db: D1Database, id: number, apiKeyHash: string): Promise<boolean> {
+  const res = await db.prepare('UPDATE merchant SET api_key_hash = ? WHERE id = ?').bind(apiKeyHash, id).run();
+  return Number(res.meta.changes ?? 0) > 0;
+}
+
+export async function merchantById(db: D1Database, id: number): Promise<Merchant | null> {
+  return db
+    .prepare('SELECT id, name, payload, image_file, created_at FROM merchant WHERE id = ?')
+    .bind(id)
+    .first<Merchant>();
 }
 
 export async function merchants(db: D1Database): Promise<Merchant[]> {
@@ -92,16 +125,6 @@ export async function expireMerchantDue(db: D1Database, merchantID: number, now:
     .run();
 }
 
-export async function pendingCounts(db: D1Database, merchantID: number, base: number): Promise<{ total: number; same: number }> {
-  const row = await db
-    .prepare(
-      `SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN base_amount = ? THEN 1 ELSE 0 END), 0) AS same
-       FROM charge WHERE merchant_id = ? AND status = ?`,
-    )
-    .bind(base, merchantID, ChargePending)
-    .first<{ total: number; same: number }>();
-  return { total: Number(row?.total ?? 0), same: Number(row?.same ?? 0) };
-}
 
 /** Nominal tagihan yang masih pending, dipakai uniq.Pick supaya nominal tak pernah kembar. */
 export async function takenAmounts(db: D1Database, merchantID: number, base: number): Promise<number[]> {
@@ -202,18 +225,34 @@ export async function expireDue(db: D1Database, now: number): Promise<void> {
  * MatchCharge mencari tagihan pending bernominal PERSIS sama, yang paling lama menunggu
  * (FIFO), lalu menandainya lunas. Return null bila tidak ada yang cocok.
  *
+ * `merchantID` membatasi pencarian ke satu merchant. Tanpa itu, pencarian bersifat global —
+ * dan notifikasi pembayaran tidak membawa identitas merchant, sehingga saat ada lebih dari satu
+ * merchant bernominal sama, pembayaran untuk yang satu bisa melunasi tagihan yang lain.
+ *
  * UPDATE ... WHERE id = (subselect) AND status = 'pending' membuat klaim tagihan tetap
  * atomik walau dua notifikasi kembar diproses bersamaan — yang kalah dapat changes = 0.
  */
-export async function matchCharge(db: D1Database, amount: number, now: number): Promise<number | null> {
+export async function matchCharge(
+  db: D1Database,
+  amount: number,
+  now: number,
+  merchantID: number | null = null,
+): Promise<number | null> {
+  const sql =
+    merchantID === null
+      ? `UPDATE charge SET status = ?, paid_at = ?
+          WHERE id = (SELECT id FROM charge WHERE status = ? AND amount = ? ORDER BY created_at ASC, id ASC LIMIT 1)
+            AND status = ?
+          RETURNING id`
+      : `UPDATE charge SET status = ?, paid_at = ?
+          WHERE id = (SELECT id FROM charge WHERE status = ? AND amount = ? AND merchant_id = ?
+                       ORDER BY created_at ASC, id ASC LIMIT 1)
+            AND status = ?
+          RETURNING id`;
+  const bound = merchantID === null ? [ChargePaid, now, ChargePending, amount, ChargePending] : [ChargePaid, now, ChargePending, amount, merchantID, ChargePending];
   const { results } = await db
-    .prepare(
-      `UPDATE charge SET status = ?, paid_at = ?
-        WHERE id = (SELECT id FROM charge WHERE status = ? AND amount = ? ORDER BY created_at ASC, id ASC LIMIT 1)
-          AND status = ?
-        RETURNING id`,
-    )
-    .bind(ChargePaid, now, ChargePending, amount, ChargePending)
+    .prepare(sql)
+    .bind(...bound)
     .all<{ id: number }>();
   const id = results?.[0]?.id;
   return id == null ? null : Number(id);
