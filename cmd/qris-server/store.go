@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -25,11 +27,12 @@ type Notification struct {
 
 // Merchant = satu QRIS statis yang diunggah. ImageFile menunjuk berkas di folder -qris-dir.
 type Merchant struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Payload   string `json:"payload"`
-	ImageFile string `json:"image_file"`
-	CreatedAt int64  `json:"created_at"`
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Payload    string `json:"payload"`
+	ImageFile  string `json:"image_file"`
+	CreatedAt  int64  `json:"created_at"`
+	apiKeyHash string
 }
 
 // Charge = permintaan bayar bernominal. Amount sudah termasuk kode unik.
@@ -65,6 +68,7 @@ func OpenStore(path string) (*Store, error) {
 			name       TEXT    NOT NULL,
 			payload    TEXT    NOT NULL UNIQUE,
 			image_file TEXT    NOT NULL,
+			api_key_hash TEXT,
 			created_at INTEGER NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS charge (
@@ -101,13 +105,27 @@ func OpenStore(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+func hashAPIKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) AuthenticateMerchant(key string) (Merchant, error) {
+	var m Merchant
+	err := s.db.QueryRow(`SELECT id, name, payload, image_file, created_at, api_key_hash FROM merchant WHERE api_key_hash = ?`, hashAPIKey(key)).Scan(&m.ID, &m.Name, &m.Payload, &m.ImageFile, &m.CreatedAt, &m.apiKeyHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, errors.New("API key tidak valid")
+	}
+	return m, err
+}
+
 // ── Merchant ────────────────────────────────────────────────────────────────
 
 func (s *Store) SaveMerchant(m Merchant) (int64, error) {
 	res, err := s.db.Exec(
-		`INSERT INTO merchant (name, payload, image_file, created_at) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(payload) DO UPDATE SET name = excluded.name, image_file = excluded.image_file`,
-		m.Name, m.Payload, m.ImageFile, time.Now().UnixMilli(),
+		`INSERT INTO merchant (name, payload, image_file, api_key_hash, created_at) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(payload) DO UPDATE SET name = excluded.name, image_file = excluded.image_file, api_key_hash = excluded.api_key_hash`,
+		m.Name, m.Payload, m.ImageFile, m.apiKeyHash, time.Now().UnixMilli(),
 	)
 	if err != nil {
 		return 0, err
@@ -139,12 +157,12 @@ func (s *Store) Merchants() ([]Merchant, error) {
 
 func (s *Store) Merchant(id int64) (Merchant, error) {
 	var m Merchant
-	q := `SELECT id, name, payload, image_file, created_at FROM merchant`
+	q := `SELECT id, name, payload, image_file, created_at, COALESCE(api_key_hash, '') FROM merchant`
 	var err error
 	if id > 0 {
-		err = s.db.QueryRow(q+` WHERE id = ?`, id).Scan(&m.ID, &m.Name, &m.Payload, &m.ImageFile, &m.CreatedAt)
+		err = s.db.QueryRow(q+` WHERE id = ?`, id).Scan(&m.ID, &m.Name, &m.Payload, &m.ImageFile, &m.CreatedAt, &m.apiKeyHash)
 	} else {
-		err = s.db.QueryRow(q + ` ORDER BY id LIMIT 1`).Scan(&m.ID, &m.Name, &m.Payload, &m.ImageFile, &m.CreatedAt)
+		err = s.db.QueryRow(q+` ORDER BY id LIMIT 1`).Scan(&m.ID, &m.Name, &m.Payload, &m.ImageFile, &m.CreatedAt, &m.apiKeyHash)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNoMerchant
@@ -153,6 +171,17 @@ func (s *Store) Merchant(id int64) (Merchant, error) {
 }
 
 // ── Charge ──────────────────────────────────────────────────────────────────
+
+func (s *Store) ExpireMerchantDue(merchantID, now int64) error {
+	_, err := s.db.Exec(`UPDATE charge SET status = ? WHERE merchant_id = ? AND status = ? AND expires_at <= ?`, ChargeExpired, merchantID, ChargePending, now)
+	return err
+}
+
+func (s *Store) PendingCounts(merchantID, base int64) (int, int, error) {
+	var total, same int
+	err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN base_amount = ? THEN 1 ELSE 0 END), 0) FROM charge WHERE merchant_id = ? AND status = ?`, base, merchantID, ChargePending).Scan(&total, &same)
+	return total, same, err
+}
 
 // TakenAmounts = nominal tagihan yang masih pending pada rentang kode unik, dipakai uniq.Pick
 // supaya dua tagihan tidak pernah punya nominal yang sama.

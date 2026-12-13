@@ -1,1 +1,8 @@
 bin/
+
+# Cloudflare Worker
+cloudflare/node_modules/
+cloudflare/.wrangler/
+cloudflare/.dev.vars
+.DS_Store
+cloudflare/dist/

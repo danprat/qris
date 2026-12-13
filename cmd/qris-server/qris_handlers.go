@@ -47,7 +47,17 @@ func (s *server) registerQRIS(mux *http.ServeMux) {
 			fail(w, err)
 			return
 		}
-		write(w, http.StatusOK, map[string]any{"id": id, "name": name, "image_file": file, "payload": payload})
+		key, err := newAPIKey()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		// Save the hash after the merchant row exists; the raw key is returned once.
+		if _, err := s.store.db.Exec(`UPDATE merchant SET api_key_hash = ? WHERE id = ?`, hashAPIKey(key), id); err != nil {
+			fail(w, err)
+			return
+		}
+		write(w, http.StatusOK, map[string]any{"id": id, "name": name, "image_file": file, "payload": payload, "api_key": key})
 	})
 
 	mux.HandleFunc("GET /qris", func(w http.ResponseWriter, r *http.Request) {
@@ -73,9 +83,34 @@ func (s *server) registerQRIS(mux *http.ServeMux) {
 		if !read(w, r, &req) {
 			return
 		}
-		m, err := s.store.Merchant(req.MerchantID)
+		key := r.Header.Get("Authorization")
+		if len(key) > 7 && key[:7] == "Bearer " {
+			key = key[7:]
+		}
+		if key == "" {
+			write(w, http.StatusUnauthorized, map[string]any{"error": "Authorization Bearer API key wajib diisi"})
+			return
+		}
+		m, err := s.store.AuthenticateMerchant(key)
+		if err != nil {
+			write(w, http.StatusUnauthorized, map[string]any{"error": err.Error()})
+			return
+		}
+		if !s.allowCharge(key, time.Now()) {
+			write(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit pembuatan charge tercapai"})
+			return
+		}
+		if err := s.store.ExpireMerchantDue(m.ID, time.Now().UnixMilli()); err != nil {
+			fail(w, err)
+			return
+		}
+		total, same, err := s.store.PendingCounts(m.ID, req.Amount)
 		if err != nil {
 			fail(w, err)
+			return
+		}
+		if total >= s.pendingTotal || same >= s.pendingPerAmount {
+			write(w, http.StatusTooManyRequests, map[string]any{"error": "batas pending payment tercapai"})
 			return
 		}
 		min, max := 1, 999

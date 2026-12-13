@@ -1,0 +1,30 @@
+name = "qris-cloudflare"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+# Semua request masuk ke Worker dulu; aset statis (dashboard, openapi.yaml) dilayani
+# lewat binding ASSETS. Ini membuat /qris-images/*, /charges/{id}, dan /docs konsisten.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[vars]
+PENDING_TOTAL = "100"
+PENDING_PER_AMOUNT = "5"
+CHARGE_RATE = "10"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "qris"
+database_id = "e7fb9b2c-3074-4e96-be6b-efc2784b22f4"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "QRIS_IMAGES"
+bucket_name = "qris-images"
+
+[triggers]
+crons = ["*/1 * * * *"]

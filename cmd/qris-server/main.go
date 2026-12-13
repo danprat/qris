@@ -3,13 +3,16 @@
 package main
 
 import (
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/saquone/qris"
@@ -27,6 +30,9 @@ const (
 //go:embed openapi.yaml
 var openapiSpec []byte
 
+//go:embed dashboard.html
+var dashboardHTML []byte
+
 // Swagger UI diambil dari CDN (versi dipin) supaya repo tidak menyimpan ~3 MB aset.
 const docsHTML = `<!doctype html>
 <html><head><meta charset="utf-8"><title>qris-server API</title>
@@ -36,11 +42,44 @@ const docsHTML = `<!doctype html>
 <script>SwaggerUIBundle({url: "openapi.yaml", dom_id: "#ui"})</script>
 </body></html>`
 
+func newAPIKey() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "qris_" + hex.EncodeToString(b), nil
+}
+
+func (s *server) allowCharge(key string, now time.Time) bool {
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	hits := s.rateHits[key]
+	cut := now.Add(-s.requestWindow)
+	kept := hits[:0]
+	for _, t := range hits {
+		if t.After(cut) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= s.requestLimit {
+		s.rateHits[key] = kept
+		return false
+	}
+	s.rateHits[key] = append(kept, now)
+	return true
+}
+
 type server struct {
-	store   *Store
-	parser  *notif.Parser
-	secret  string
-	qrisDir string
+	store            *Store
+	parser           *notif.Parser
+	secret           string
+	qrisDir          string
+	pendingTotal     int
+	pendingPerAmount int
+	requestLimit     int
+	requestWindow    time.Duration
+	rateMu           sync.Mutex
+	rateHits         map[string][]time.Time
 }
 
 func main() {
@@ -49,6 +88,9 @@ func main() {
 	patternsFile := flag.String("patterns", "", "berkas pola regex nominal, satu per baris (default: katalog bawaan)")
 	dbPath := flag.String("db", "qris.db", "berkas SQLite")
 	qrisDir := flag.String("qris-dir", "qris-images", "folder penyimpan gambar QRIS statis yang diunggah")
+	pendingTotal := flag.Int("pending-total", 100, "maksimal pending charge per merchant")
+	pendingPerAmount := flag.Int("pending-per-amount", 5, "maksimal pending charge per nominal dasar")
+	requestLimit := flag.Int("charge-rate", 10, "maksimal pembuatan charge per API key per window")
 	catalogFile := flag.String("catalog", "", "berkas katalog gateway JSON (default: katalog bawaan)")
 	flag.Parse()
 
@@ -93,9 +135,17 @@ func main() {
 		log.Print("PERINGATAN: -secret kosong, tanda tangan /notification TIDAK diperiksa")
 	}
 
-	s := &server{store: store, parser: parser, secret: *secret, qrisDir: *qrisDir}
+	s := &server{store: store, parser: parser, secret: *secret, qrisDir: *qrisDir, pendingTotal: *pendingTotal, pendingPerAmount: *pendingPerAmount, requestLimit: *requestLimit, requestWindow: time.Minute, rateHits: make(map[string][]time.Time)}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(dashboardHTML)
+	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		write(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
@@ -115,6 +165,14 @@ func main() {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write([]byte(docsHTML))
 	})
+
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			_ = s.store.ExpireDue(time.Now().UnixMilli())
+		}
+	}()
 
 	mux.HandleFunc("POST /to-dynamic", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

@@ -1,0 +1,28 @@
+{
+  "name": "qris-cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:e2e": "bash test/e2e/run.sh",
+    "test:smoke": "node test/e2e/prod-smoke.mjs",
+    "sync:openapi": "node scripts/sync-openapi.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply qris --local",
+    "db:migrate:remote": "wrangler d1 migrations apply qris --remote"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "pngjs": "^7.0.0",
+    "qrcode": "^1.5.4",
+    "typescript": "^5.0.0",
+    "vitest": "^3.0.0",
+    "wrangler": "^4.0.0"
+  },
+  "dependencies": {
+    "jpeg-js": "^0.4.4",
+    "jsqr": "^1.4.0"
+  }
+}

@@ -1,0 +1,83 @@
+[
+  {
+    "id": "mitra-1688-lunas",
+    "package_name": "com.bukalapak.mitra",
+    "gateway": "mitra-bukalapak",
+    "title": "Pelanggan berhasil bayar pakai kode QR!",
+    "text": "Pembayaran transaksi INV-GR-00061N1U0 sebesar Rp1.688 berhasil diproses. Klik buat cek saldo kamu",
+    "amount": 1688,
+    "note": "Pembayaran NYATA 13 Des 2026: charge #4 (base 1.000 + kode unik 688) ditandai lunas 56 detik setelah QR dibayar."
+  },
+  {
+    "id": "mitra-1-tanpa-pemisah",
+    "package_name": "com.bukalapak.mitra",
+    "gateway": "mitra-bukalapak",
+    "title": "Pembayaran Masuk",
+    "text": "Pembayaran transaksi INV-GR-00061CRKZ sebesar Rp1 berhasil diproses. Klik buat cek saldo kamu",
+    "amount": 1,
+    "note": "Nominal satu digit tanpa pemisah ribuan — bentuk paling rawan salah baca."
+  },
+  {
+    "id": "mitra-1426-sen",
+    "package_name": "com.bukalapak.mitra",
+    "gateway": "mitra-bukalapak",
+    "title": "Pembayaran Masuk",
+    "text": "Pembayaran transaksi INV-GR-00061CRKZ sebesar Rp1.426,00 berhasil diproses.",
+    "amount": 1426,
+    "note": "Format baku Indonesia. Sebelum toRupiah() diperbaiki ini terbaca 142600 — seratus kali lipat, tidak akan pernah cocok dengan tagihan."
+  },
+  {
+    "id": "mitra-promo-campaign",
+    "package_name": "com.bukalapak.mitra",
+    "gateway": "mitra-bukalapak",
+    "title": "Pembayaran Masuk",
+    "text": "Liga PDAM masih panas! Kejar poin dan rebut kesempatan raih saldo Rp500.000!",
+    "amount": null,
+    "note": "Notifikasi NYATA dari channel mitra_bukalapak_campaign. Wajib TIDAK terbaca: dulu pola lebar 'Rp([0-9.,]+)' melaporkan ini sebagai pembayaran Rp500.000."
+  },
+  {
+    "id": "mitra-idr",
+    "package_name": "com.bukalapak.mitra",
+    "gateway": "mitra-bukalapak",
+    "title": "Pembayaran Masuk",
+    "text": "Kamu menerima pembayaran sebesar IDR 10.000 dari pembeli",
+    "amount": 10000,
+    "note": "Sebagian aplikasi menulis IDR, bukan Rp."
+  },
+  {
+    "id": "mitra-rp-titik",
+    "package_name": "com.bukalapak.mitra",
+    "gateway": "mitra-bukalapak",
+    "title": "Pembayaran Masuk",
+    "text": "Pembayaran QRIS masuk Rp. 25.000",
+    "amount": 25000,
+    "note": "Varian 'Rp.' dengan spasi setelah titik."
+  },
+  {
+    "id": "dana-50137",
+    "package_name": "id.dana",
+    "gateway": "dana",
+    "title": "DANA Bisnis",
+    "text": "Rp50.137 diterima DANA Bisnis.",
+    "amount": 50137,
+    "note": "Format DANA Bisnis yang sudah terverifikasi di perangkat."
+  },
+  {
+    "id": "dana-1250000",
+    "package_name": "id.dana",
+    "gateway": "dana",
+    "title": "DANA Bisnis",
+    "text": "Rp1.250.000 diterima dari pelanggan",
+    "amount": 1250000,
+    "note": "Nominal besar dengan dua pemisah ribuan."
+  },
+  {
+    "id": "dana-tanpa-kata-diterima",
+    "package_name": "id.dana",
+    "gateway": "dana",
+    "title": "DANA Bisnis",
+    "text": "Kamu menerima Rp1.234 dari Budi",
+    "amount": null,
+    "note": "Pola DANA menjangkar pada kata 'diterima' SETELAH nominal. Bentuk 'menerima Rp…' belum tercakup — jangan dilonggarkan tanpa teks asli dari perangkat."
+  }
+]

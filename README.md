@@ -8,10 +8,11 @@ Library Go **Self-Hosted** open-source dan server HTTP untuk **QRIS**: mengubah 
 
 Diekstrak dari core payment engine [saquone](https://github.com/Saquone). **100% Self-Hosted. Tanpa autentikasi wajib, tanpa database rumit, tanpa API key. Lisensi MIT.**
 
-Dapat digunakan melalui **3 cara**:
+Dapat digunakan melalui **4 cara**:
 1. **Library Go** (zero-dependency core package)
 2. **CLI Command Line Tool** (`bin/qris`)
 3. **HTTP API Server** (`bin/qris-server`)
+4. **Cloudflare Worker + D1 + R2** (`cloudflare/`) — hosting penuh tanpa server sendiri
 
 ---
 
@@ -73,6 +74,25 @@ p, _ := notif.New([]string{
 // Ekstrak nominal dari teks notifikasi
 amount, err := p.ParseAmount("Pembayaran Masuk: Rp1.426 diterima DANA Bisnis.") // 1426
 ```
+
+`notif.ToRupiah` menormalkan potongan nominal dengan aturan yang sama di Go, TypeScript (Worker), dan
+Kotlin (APK): koma hanya pemisah desimal bila diikuti 1–2 digit, titik selalu pemisah ribuan. Jadi
+`Rp1.426,00` terbaca **1426**, bukan 142600.
+
+Pola diuji terhadap teks notifikasi **nyata**, bukan karangan. Fixture-nya ada di
+`cloudflare/test/fixtures/notifikasi-nyata.json` dan dipakai juga oleh uji APK, sehingga kedua parser
+tidak bisa berbeda pendapat soal teks yang sama. Kasus `mitra-1688-lunas` adalah pembayaran sungguhan
+yang melunasi tagihan #4:
+
+```
+Pelanggan berhasil bayar pakai kode QR!
+Pembayaran transaksi INV-GR-00061N1U0 sebesar Rp1.688 berhasil diproses. Klik buat cek saldo kamu
+```
+
+> **Aturan menambah pola:** jangan pernah memakai `Rp` telanjang kalau aplikasi itu juga mengirim
+> promo. Mitra Bukalapak mengirim `raih saldo Rp500.000!` dari channel campaign-nya, dan pola lebar
+> akan melaporkannya sebagai pembayaran masuk. Jangkar polanya pada frasa transaksi (`sebesar`,
+> `menerima pembayaran`, nomor invoice) dan sertakan teks promo sebagai kasus negatif.
 
 Gunakan `DedupKey` untuk mencegah pemrosesan ulang notifikasi duplikat dari Android:
 
@@ -204,6 +224,30 @@ curl -X POST http://localhost:8080/charges -d '{"amount":1000}'
 curl http://localhost:8080/charges/3
 # → {"id":3,"amount":1426,"status":"paid","paid_at":1787117996120}
 ```
+
+---
+
+## 4. Hosting Cloudflare (Worker + D1 + R2)
+
+`cloudflare/` adalah port penuh `qris-server` ke **Cloudflare Workers**: API yang sama, D1
+sebagai database, R2 untuk gambar QRIS, dan Cron Trigger untuk expire tagihan.
+
+```bash
+cd cloudflare
+npm install
+npx wrangler login
+npx wrangler d1 create qris              # salin database_id ke wrangler.toml
+npx wrangler r2 bucket create qris-images
+npm run db:migrate:remote
+npx wrangler secret put NOTIFICATION_SECRET
+npm run deploy
+```
+
+Setelah deploy, dashboard ada di `https://<worker>.workers.dev/` dan Swagger UI di `/docs`.
+Semua endpoint Go tersedia: `/to-dynamic`, `/validate`, `/merchant`, `/decode`, `/parse`,
+`/qris`, `/qris-images/{file}`, `/charges`, `/charges/{id}`, `/gateways`, `/notification`,
+`/notifications`. Detail, catatan operasional, dan perintah test ada di
+[`cloudflare/README.md`](cloudflare/README.md).
 
 ---
 

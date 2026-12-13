@@ -1,0 +1,191 @@
+# qris-cloudflare — hosting penuh di Cloudflare
+
+Port lengkap `cmd/qris-server` (Go) ke **Cloudflare Workers**, dengan **D1** sebagai database
+dan **R2** untuk gambar QRIS. Kontrak API, status code, dan pesan error dibuat identik, jadi
+aplikasi Android (`android-notification-listener`) dan dashboard yang sudah ada langsung jalan.
+
+| Komponen | Cloudflare | Padanan di server Go |
+|---|---|---|
+| HTTP API + dashboard | Worker (`src/index.ts`) | `net/http` mux |
+| Database | D1 (`merchant`, `charge`, `notification`, `rate_hit`) | SQLite `qris.db` |
+| Gambar QRIS | R2 bucket `QRIS_IMAGES` | folder `-qris-dir` |
+| Expire pending tiap menit | Cron Trigger | ticker `time.NewTicker(time.Minute)` |
+| Decode QR dari gambar | `src/decode.ts` (jsQR + PNG/JPEG decoder) | `qrimage` (gozxing) |
+| Rate limit charge | tabel `rate_hit` di D1 (sliding window 1 menit) | map in-memory |
+| Dashboard | `public/index.html` (Workers Assets) | `dashboard.html` |
+
+## Keamanan: `ADMIN_TOKEN`
+
+Worker ini hidup di internet terbuka, jadi endpoint yang menampilkan data pembeli atau memakan
+CPU besar dijaga header `x-admin-token` (atau `Authorization: Bearer <ADMIN_TOKEN>`):
+
+| Wajib `ADMIN_TOKEN` | Tetap publik |
+|---|---|
+| `GET /qris`, `POST /qris` | `GET /health`, `GET /gateways`, `GET /docs`, `GET /openapi.yaml` |
+| `GET /charges`, `GET /charges/{id}` | `POST /to-dynamic`, `POST /validate`, `POST /merchant` |
+| `GET /notifications` | `POST /notification` (dijaga HMAC `X-Signature`) |
+| `POST /decode` | `POST /parse` mode katalog (`package_name`/`text`) |
+| `POST /parse` mode `patterns` (regex dari klien) | |
+
+```bash
+npx wrangler secret put ADMIN_TOKEN
+```
+
+Bila `ADMIN_TOKEN` kosong, penjagaan mati — hanya untuk dev lokal.
+
+## Endpoint (paritas 1:1)
+
+`GET /` · `GET /health` · `GET /gateways` · `GET /docs` · `GET /openapi.yaml` ·
+`POST /to-dynamic` · `POST /validate` · `POST /merchant` · `POST /decode` · `POST /parse` ·
+`POST /qris` · `GET /qris` · `GET /qris-images/{file}` · `POST /charges` · `GET /charges` ·
+`GET /charges/{id}` · `POST /notification` · `GET /notifications`
+
+`POST /qris` menerima bytes gambar PNG/JPEG dan men-decode payload-nya di Worker, sama seperti
+server Go. Untuk klien yang sudah punya payload teks (aplikasi Android), kirim header
+`x-qris-payload: <payload>` agar decode gambar dilewati. Payload selalu divalidasi
+(`ValidateStatic`: CRC, tag wajib, statis, IDR) sebelum disimpan.
+
+## Status deploy
+
+| Item | Nilai |
+|---|---|
+| Worker | https://qris-cloudflare.dany-dto.workers.dev |
+| Dashboard | https://qris-cloudflare.dany-dto.workers.dev/ |
+| Swagger UI | https://qris-cloudflare.dany-dto.workers.dev/docs |
+| D1 | `qris` (`e7fb9b2c-3074-4e96-be6b-efc2784b22f4`, region APAC) |
+| R2 | `qris-images` |
+| Cron | `*/1 * * * *` (expire pending + bersihkan rate limit) |
+
+## Prasyarat
+
+```bash
+npm install
+npx wrangler login
+```
+
+## Setup resource (sekali)
+
+```bash
+npx wrangler d1 create qris
+npx wrangler r2 bucket create qris-images
+```
+
+Salin `database_id` dari output D1 ke `wrangler.toml` (ganti `REPLACE_WITH_D1_DATABASE_ID`),
+lalu terapkan migrasi:
+
+```bash
+npm run db:migrate:remote
+```
+
+Set secret HMAC untuk `/notification` (wajib untuk produksi):
+
+```bash
+npx wrangler secret put NOTIFICATION_SECRET
+```
+
+## Jalankan lokal
+
+```bash
+npm run db:migrate:local
+npm run dev            # http://localhost:8787
+```
+
+Secret lokal bisa ditaruh di `.dev.vars`:
+
+```
+NOTIFICATION_SECRET=secret_rahasia_kamu
+```
+
+## Test
+
+```bash
+npm test          # unit: QRIS TLV/CRC, parser notifikasi, katalog, kode unik
+npm run typecheck # tsc strict untuk src/
+npm run test:e2e  # D1+R2 lokal: upload QR → charge → notifikasi HMAC → paid/expired/rate limit
+```
+
+`npm run test:e2e` memakai database lokal yang bersih, menjalankan `wrangler dev`, lalu
+memeriksa 55 perilaku end-to-end (termasuk decode PNG/JPEG, cron, dan batas pending).
+
+Smoke test terhadap Worker yang sudah live (butuh secret HMAC yang sama dengan produksi):
+
+```bash
+BASE_URL=https://qris-cloudflare.dany-dto.workers.dev \
+NOTIFICATION_SECRET=$(grep -o '=.*' .dev.vars | cut -c2-) \
+npm run test:smoke
+```
+
+Skrip ini membuat satu merchant + charge + notifikasi bertanda tangan, memastikan tagihan
+berubah menjadi `paid`, lalu mencetak perintah SQL/R2 untuk membersihkan data uji.
+
+## Deploy
+
+```bash
+npm run deploy
+```
+
+Verifikasi setelah deploy:
+
+```bash
+curl -s https://<worker>.workers.dev/health
+curl -s https://<worker>.workers.dev/gateways
+```
+
+## Migrasi data dari server Go (opsional)
+
+Kalau `qris-server` sudah berjalan dengan data nyata, ekspor `qris.db` ke D1 dan unggah
+gambarnya ke R2:
+
+```bash
+node scripts/export-sqlite.mjs --db ../qris.db --out ../qris-export.sql
+npx wrangler d1 execute qris --remote --file ../qris-export.sql
+./scripts/upload-images.sh ../qris-images
+```
+
+## Batas & penjagaan
+
+| Hal | Nilai |
+|---|---|
+| Nominal tagihan | 1 .. Rp 1.000.000.000.000 |
+| Masa berlaku tagihan | 1 .. 86.400 detik (24 jam) |
+| Rentang kode unik | 0 .. 9.999 |
+| Body JSON | 1 MB (dihitung dalam byte) |
+| Body gambar | 5 MB |
+| Gambar PNG | maks 4 MP |
+| Gambar JPEG | maks 1,5 MP — `jpeg-js` butuh ~82 MB RSS untuk 1,44 MP, sedangkan isolate Worker 128 MB |
+| Jendela `posted_at` notifikasi | 10 menit ke belakang, 5 menit ke depan |
+| Retensi | notifikasi 30 hari, tagihan non-pending 90 hari |
+
+Dua penjagaan integritas pembayaran yang wajib diketahui:
+
+1. **Package di luar katalog tidak dicocokkan.** Dulu notifikasi dari paket apa pun diparse dengan
+   gabungan pola semua gateway, sehingga aplikasi asing bisa melunasi tagihan yang nominalnya
+   kebetulan sama. Sekarang `package_name` harus ada di `gateways.json`; kalau tidak, respons
+   berisi `verified: false` + `reason: "gateway tidak ada di katalog"`.
+2. **`posted_at` basi tidak dicocokkan.** Antrean outbox di HP bisa ter-flush berhari-hari kemudian
+   (pernah terjadi: 8 notifikasi bertanggal bulan lalu masuk sekaligus). Tanpa jendela waktu,
+   notifikasi lama bisa melunasi tagihan baru.
+
+Keduanya tetap dijawab `200` supaya aplikasi tidak mengirim ulang selamanya; lihat field `reason`.
+
+## Catatan operasional
+
+- `PENDING_TOTAL` (100), `PENDING_PER_AMOUNT` (5), dan `CHARGE_RATE` (10/menit) diatur di
+  `[vars]` `wrangler.toml`.
+- Cron Trigger `*/1 * * * *` menandai tagihan pending yang lewat waktu menjadi `expired` dan
+  membersihkan `rate_hit` lama. Setiap eksekusi menulis heartbeat ke tabel `cron_run`, jadi
+  kesehatan cron bisa dicek kapan saja:
+
+  ```bash
+  npx wrangler d1 execute qris --remote \
+    --command "SELECT ran_at, expired, (strftime('%s','now')*1000 - ran_at)/1000 AS age_seconds FROM cron_run"
+  ```
+
+  `age_seconds` harus < 90 pada Worker yang sehat. Kolom `expired` dan `pruned_notifications`
+  menunjukkan berapa baris yang dirapikan pada eksekusi terakhir.
+- `NOTIFICATION_SECRET` kosong = tanda tangan `X-Signature` **tidak** diperiksa (sama seperti
+  `-secret` kosong di server Go). Isi secret ini di produksi.
+- Rate limit memakai D1 supaya konsisten antar-isolate (bukan per-isolate seperti server Go).
+- Gambar QRIS disajikan dari R2 lewat `GET /qris-images/{file}`.
+- `.dev.vars` berisi `NOTIFICATION_SECRET` produksi untuk dipakai smoke test lokal; berkas ini
+  di-gitignore dan tidak ikut ter-commit.

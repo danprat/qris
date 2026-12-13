@@ -1,9 +1,151 @@
 [
   {
+    "key": "mitra-bukalapak",
+    "label": "Mitra Bukalapak",
+    "packages": [
+      "com.bukalapak.mitra"
+    ],
+    "verified": true,
+    "patterns": [
+      "(?i)sebesar\\s+(?:IDR|Rp\\.?)\\s?([0-9.,]+)",
+      "(?i)(?:menerima|diterima)\\s+pembayaran\\s+(?:sebesar\\s+)?(?:IDR|Rp\\.?)\\s?([0-9.,]+)",
+      "(?i)pembayaran\\s+(?:QRIS\\s+)?(?:masuk|diterima)\\s+(?:sebesar\\s+)?(?:IDR|Rp\\.?)\\s?([0-9.,]+)"
+    ]
+  },
+  {
     "key": "dana",
     "label": "DANA Bisnis",
-    "packages": ["id.dana"],
+    "packages": [
+      "id.dana"
+    ],
     "verified": true,
-    "patterns": ["(?i)Rp\\s?([0-9.,]+)\\s*diterima"]
+    "patterns": [
+      "(?i)Rp\\s?([0-9.,]+)\\s*diterima"
+    ]
+  },
+  {
+    "key": "gopay",
+    "label": "GoPay Merchant",
+    "packages": [
+      "com.gojek.gopaymerchant"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)menerima\\s+(?:pembayaran\\s+)?Rp\\s?([0-9.,]+)",
+      "(?i)pembayaran\\s+Rp\\s?([0-9.,]+)\\s*berhasil",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "grab",
+    "label": "Grab Merchant",
+    "packages": [
+      "com.grab.merchant"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)(?:menerima|diterima)\\s*(?:pembayaran\\s*)?Rp\\s?([0-9.,]+)",
+      "(?i)pembayaran\\s+Rp\\s?([0-9.,]+)"
+    ]
+  },
+  {
+    "key": "bri",
+    "label": "BRI Merchant",
+    "packages": [
+      "id.co.bri.merchant"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)sebesar\\s+Rp\\s?([0-9.,]+)",
+      "(?i)menerima\\s+(?:pembayaran\\s+)?(?:QRIS\\s+)?Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "shopeepay",
+    "label": "ShopeePay Merchant",
+    "packages": [
+      "com.shopeepay.merchant.id",
+      "com.shopee.mitra.id"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)pembayaran\\s+(?:ShopeePay\\s+)?Rp\\s?([0-9.,]+)",
+      "(?i)menerima\\s+Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima|berhasil)"
+    ]
+  },
+  {
+    "key": "ovo",
+    "label": "OVO",
+    "packages": [
+      "ovo.id"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)menerima\\s+Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "linkaja",
+    "label": "LinkAja",
+    "packages": [
+      "com.telkom.mwallet"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)menerima\\s+Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "brimo",
+    "label": "BRImo",
+    "packages": [
+      "id.co.bri.brimo"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)(?:dana\\s+masuk|kredit)\\s*Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "bca",
+    "label": "myBCA / blu",
+    "packages": [
+      "com.bca.mybca.omni.android",
+      "com.bcadigital.blu"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)(?:dana\\s+masuk|kredit)\\s*Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "bni",
+    "label": "wondr by BNI",
+    "packages": [
+      "id.bni.wondr"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)(?:dana\\s+masuk|kredit)\\s*Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
+  },
+  {
+    "key": "jago",
+    "label": "Bank Jago",
+    "packages": [
+      "com.jago.digitalBanking"
+    ],
+    "verified": false,
+    "patterns": [
+      "(?i)(?:dana\\s+masuk|kredit)\\s*Rp\\s?([0-9.,]+)",
+      "(?i)Rp\\s?([0-9.,]+)\\s*(?:masuk|diterima)"
+    ]
   }
 ]
