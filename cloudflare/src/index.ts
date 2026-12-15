@@ -513,21 +513,24 @@ export default {
     }
   },
 
-  async scheduled(_event: ScheduledController, env: Env): Promise<void> {
+  async scheduled(event: ScheduledController, env: Env): Promise<void> {
     const now = Date.now();
+    if (event.cron === '0 20 * * *') {
+      const pruned = await prune(env.DB, now);
+      await env.DB.prepare('UPDATE cron_run SET pruned_notifications = ? WHERE id = 1').bind(pruned.notifications).run();
+      return;
+    }
     const expired = await env.DB
       .prepare('UPDATE charge SET status = ? WHERE status = ? AND expires_at < ?')
       .bind('expired', 'pending', now)
       .run();
     await env.DB.prepare('DELETE FROM rate_hit WHERE at <= ?').bind(now - RATE_WINDOW_MS * 5).run();
-    // Retensi: notifikasi 30 hari, tagihan non-pending 90 hari (pending tidak disentuh).
-    const pruned = await prune(env.DB, now);
-    // Heartbeat: bukti cron benar-benar berjalan (lihat README, bagian operasional).
+    // Heartbeat preserves the last daily retention count.
     await env.DB
       .prepare(
-        'INSERT INTO cron_run (id, ran_at, expired, pruned_notifications) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET ran_at = excluded.ran_at, expired = excluded.expired, pruned_notifications = excluded.pruned_notifications',
+        'INSERT INTO cron_run (id, ran_at, expired) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET ran_at = excluded.ran_at, expired = excluded.expired',
       )
-      .bind(now, Number(expired.meta.changes ?? 0), pruned.notifications)
+      .bind(now, Number(expired.meta.changes ?? 0))
       .run();
   },
 };
