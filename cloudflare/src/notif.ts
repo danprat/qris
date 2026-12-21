@@ -88,18 +88,43 @@ export function findAmount(patterns: RegExp[], rawText: string): number | null {
   return null;
 }
 
+const UNIQUE_TIERS = [99, 299, 999];
+
 /**
  * Pick memilih kode dari [min,max] yang belum menghasilkan nominal terpakai;
  * taken = nominal final (base + kode) yang masih pending. Nominal manual = min == max.
  *
- * Kode dipilih acak, bukan berurutan: nominal berikutnya yang bisa ditebak
- * memancing pembayaran nyasar ke transaksi orang lain.
+ * Memakai **tiered random** (`1..99` → `1..299` → `1..999` → `max`):
+ * - Di kondisi normal, kode selalu diacak di tier terkecil (`1..99`, maks Rp 99) supaya
+ *   pembeli tidak kaget mendapat kode besar (mis. Rp 950).
+ * - Tetap acak (bukan berurutan) agar nominal berikutnya tidak mudah ditebak.
+ * - Otomatis melebar ke tier berikutnya saat ruang kosong tier saat ini < 30% (atau < 10 slot),
+ *   sehingga tetap aman saat trafik tinggi tanpa kehabisan slot.
  */
 export function pickUniqueCode(base: number, min: number, max: number, taken: number[]): number {
   if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || max < min) throw new Error(ErrRange);
   const used = new Set(taken);
+  const caps: number[] = [];
+  for (const t of UNIQUE_TIERS) {
+    if (t >= min && t < max) caps.push(t);
+  }
+  caps.push(max);
+
   const free: number[] = [];
-  for (let c = min; c <= max; c++) if (!used.has(base + c)) free.push(c);
-  if (free.length === 0) throw new Error(ErrExhausted);
-  return free[Math.floor(Math.random() * free.length)];
+  let cursor = min;
+  for (const cap of caps) {
+    for (; cursor <= cap; cursor++) {
+      if (!used.has(base + cursor)) free.push(cursor);
+    }
+    if (cap === max) {
+      if (free.length === 0) throw new Error(ErrExhausted);
+      return free[Math.floor(Math.random() * free.length)];
+    }
+    const span = cap - min + 1;
+    const minFree = Math.max(10, Math.ceil(span * 0.3));
+    if (free.length >= minFree) {
+      return free[Math.floor(Math.random() * free.length)];
+    }
+  }
+  throw new Error(ErrExhausted);
 }

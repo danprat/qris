@@ -12,12 +12,15 @@ var (
 	ErrExhausted = errors.New("semua kode unik pada rentang ini sedang dipakai")
 )
 
+var uniqueTiers = [...]int{99, 299, 999}
+
 // Pick memilih kode dari [min,max] yang belum menghasilkan nominal terpakai;
 // taken = nominal final (base + kode) yang masih pending. Nominal manual =
 // min == max.
 //
-// Kode dipilih acak, bukan berurutan: nominal berikutnya yang bisa ditebak
-// memancing pembayaran nyasar ke transaksi orang lain.
+// Memakai tiered random (1..99 -> 1..299 -> 1..999 -> max): kondisi normal
+// selalu diacak pada tier kecil agar nominal tambahan tidak memberatkan pembeli,
+// dan otomatis melebar bila ruang kosong tier saat ini < 30% (atau < 10 slot).
 func Pick(base int64, min, max int, taken []int64) (int, error) {
 	if min < 0 || max < min {
 		return 0, ErrRange
@@ -26,14 +29,38 @@ func Pick(base int64, min, max int, taken []int64) (int, error) {
 	for _, a := range taken {
 		used[a] = true
 	}
-	var free []int
-	for c := min; c <= max; c++ {
-		if !used[base+int64(c)] {
-			free = append(free, c)
+
+	caps := make([]int, 0, len(uniqueTiers)+1)
+	for _, t := range uniqueTiers {
+		if t >= min && t < max {
+			caps = append(caps, t)
 		}
 	}
-	if len(free) == 0 {
-		return 0, ErrExhausted
+	caps = append(caps, max)
+
+	var free []int
+	cursor := min
+	for _, limit := range caps {
+		for ; cursor <= limit; cursor++ {
+			if !used[base+int64(cursor)] {
+				free = append(free, cursor)
+			}
+		}
+		if limit == max {
+			if len(free) == 0 {
+				return 0, ErrExhausted
+			}
+			return free[rand.IntN(len(free))], nil
+		}
+		span := limit - min + 1
+		// ceil(span * 0.3) dengan integer arithmetic
+		minFree := (span*3 + 9) / 10
+		if minFree < 10 {
+			minFree = 10
+		}
+		if len(free) >= minFree {
+			return free[rand.IntN(len(free))], nil
+		}
 	}
-	return free[rand.IntN(len(free))], nil
+	return 0, ErrExhausted
 }

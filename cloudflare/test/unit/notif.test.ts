@@ -167,4 +167,48 @@ describe('notif', () => {
     expect(() => pickUniqueCode(1000, 5, 1, [])).toThrow(ErrRange);
     expect(() => pickUniqueCode(1000, 1, 3, [1001, 1002, 1003])).toThrow(ErrExhausted);
   });
+
+  it('pickUniqueCode memakai tiered random: normal di 1..99 lalu melebar saat padat', () => {
+    const base = 50000;
+    // Kondisi normal (0–5 pending): selalu pilih acak di tier kecil 1..99.
+    const lowTaken = [base + 1, base + 2, base + 50];
+    const seen = new Set<number>();
+    for (let i = 0; i < 100; i++) {
+      const code = pickUniqueCode(base, 1, 999, lowTaken);
+      expect(code).toBeGreaterThanOrEqual(1);
+      expect(code).toBeLessThanOrEqual(99);
+      expect(lowTaken).not.toContain(base + code);
+      seen.add(code);
+    }
+    expect(seen.size).toBeGreaterThan(10); // benar-benar acak, bukan berurutan
+
+    // Tier 1 (1..99) terisi >= 70% (70 kode terpakai, sisa 29 < 30): melebar ke 1..299.
+    const tier1Crowded = Array.from({ length: 70 }, (_, i) => base + i + 1);
+    let sawTier2 = false;
+    for (let i = 0; i < 100; i++) {
+      const code = pickUniqueCode(base, 1, 999, tier1Crowded);
+      expect(code).toBeGreaterThanOrEqual(1);
+      expect(code).toBeLessThanOrEqual(299);
+      if (code >= 100) sawTier2 = true;
+    }
+    expect(sawTier2).toBe(true);
+
+    // Tier 1+2 (1..299) terisi >= 70% (210 kode terpakai, sisa 89 < 90): melebar ke 1..999.
+    const tier2Crowded = Array.from({ length: 210 }, (_, i) => base + i + 1);
+    let sawTier3 = false;
+    for (let i = 0; i < 100; i++) {
+      const code = pickUniqueCode(base, 1, 999, tier2Crowded);
+      expect(code).toBeGreaterThanOrEqual(1);
+      expect(code).toBeLessThanOrEqual(999);
+      if (code >= 300) sawTier3 = true;
+    }
+    expect(sawTier3).toBe(true);
+
+    // Rentang khusus di atas 99 tetap dihormati.
+    for (let i = 0; i < 30; i++) {
+      const code = pickUniqueCode(base, 500, 600, []);
+      expect(code).toBeGreaterThanOrEqual(500);
+      expect(code).toBeLessThanOrEqual(600);
+    }
+  });
 });
