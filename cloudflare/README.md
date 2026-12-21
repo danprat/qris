@@ -202,6 +202,17 @@ Keduanya tetap dijawab `200` supaya aplikasi tidak mengirim ulang selamanya; lih
    dicocokkan. Dulu field yang hilang diam-diam diganti `now`, sehingga jendela 10 menit di atas
    tidak pernah berlaku — notifikasi basi tetap bisa melunasi tagihan.
 
+4. **`tx_id` adalah kunci idempoten (migrasi 0008).** ID transaksi merchant (`INV-GR-...`) diambil
+   dari field `tx_id` bila klien mengirimnya, atau diekstrak dari teks notifikasi bila tidak.
+   Unique index parsial `notification_tx_id_unique(package_name, tx_id)` membuat pengiriman ulang
+   transaksi yang sama **tidak** menambah baris — termasuk saat `posted_at`-nya berbeda karena
+   notifikasi di-sweep ulang setelah listener rebind. Notifikasi lama tanpa ID tetap dijamin oleh
+   index lama `notification_dedup(package_name, text, posted_at)`.
+
+   Nominal unik **tidak** bisa menggantikan `tx_id`: dua transaksi berbeda bisa bernominal sama
+   (kode unik kebetulan sama pada hari berbeda), dan nominal unik hanya tersedia untuk tagihan yang
+   memang dibuat lewat `POST /charges`.
+
 ### Scope merchant (bila lebih dari satu merchant)
 
 Notifikasi pembayaran tidak membawa identitas merchant, jadi default-nya pencocokan bersifat

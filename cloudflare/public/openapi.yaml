@@ -311,6 +311,10 @@ paths:
                 package_name: { type: string, example: "id.dana" }
                 title: { type: string, example: "Pembayaran Masuk" }
                 text: { type: string, example: "Rp50.137 diterima DANA Bisnis." }
+                tx_id:
+                  type: [string, "null"]
+                  description: ID transaksi dari aplikasi merchant; bila kosong Worker mencoba mengekstrak dari teks.
+                  example: "INV-GR-00063VTZ9"
                 posted_at:
                   type: integer
                   format: int64
@@ -326,6 +330,7 @@ paths:
                 properties:
                   package_name: { type: string }
                   posted_at: { type: integer, format: int64 }
+                  tx_id: { type: [string, "null"] }
                   matched: { type: boolean, description: "nominal berhasil dibaca" }
                   amount:
                     type: [integer, "null"]
@@ -382,6 +387,7 @@ paths:
                         title: { type: string }
                         text: { type: string }
                         posted_at: { type: integer, format: int64 }
+                        tx_id: { type: [string, "null"] }
                         amount: { type: [integer, "null"] }
                         received_at: { type: integer, format: int64 }
 

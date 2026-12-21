@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { all, allPatterns, byPackage, catalogPatterns, patternsForPackage } from '../../src/catalog';
-import { compilePattern, compilePatterns, findAmount, parseAmount, pickUniqueCode, toRupiah, ErrExhausted, ErrNoMatch, ErrNoPattern, ErrRange } from '../../src/notif';
+import { compilePattern, compilePatterns, findAmount, findTransactionId, parseAmount, pickUniqueCode, toRupiah, ErrExhausted, ErrNoMatch, ErrNoPattern, ErrRange } from '../../src/notif';
 
 describe('catalog', () => {
   it('salinan gateways.json identik dengan sumber kebenaran di repo Go', () => {
@@ -51,6 +51,19 @@ describe('notif', () => {
     const patterns = catalogPatterns();
     expect(parseAmount(patterns, 'Rp50.137 diterima DANA Bisnis.')).toBe(50137);
     expect(parseAmount(patterns, 'Rp1.250.000 diterima dari pelanggan')).toBe(1250000);
+  });
+
+  it('mengekstrak tx_id Mitra Bukalapak dan menolak package lain', () => {
+    expect(findTransactionId('com.bukalapak.mitra', 'Pembayaran transaksi INV-GR-00063VTZ9 sebesar Rp1.896')).toBe('INV-GR-00063VTZ9');
+    expect(findTransactionId('com.bukalapak.mitra', 'pembayaran inv-gr-abc123 sebesar Rp1.000')).toBe('INV-GR-ABC123');
+    expect(findTransactionId('id.dana', 'Pembayaran transaksi INV-GR-00063VTZ9 sebesar Rp1.896')).toBeNull();
+  });
+
+  it('tx_id mempertahankan tanda hubung di tengah dan tidak menyerap yang di akhir', () => {
+    // Regresi: pola karakter-kelas memotong INV-GR-0006-3VTZ9 menjadi INV-GR-0006, sehingga
+    // dua transaksi berbeda bisa menyusut jadi satu tx_id dan yang kedua hilang dari D1.
+    expect(findTransactionId('com.bukalapak.mitra', 'transaksi INV-GR-0006-3VTZ9 sebesar Rp1.000')).toBe('INV-GR-0006-3VTZ9');
+    expect(findTransactionId('com.bukalapak.mitra', 'transaksi INV-GR-00063VTZ9- sebesar Rp1.000')).toBe('INV-GR-00063VTZ9');
   });
 
   it('memperlakukan koma sebagai desimal hanya bila diikuti 1-2 digit', () => {

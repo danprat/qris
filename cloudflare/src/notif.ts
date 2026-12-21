@@ -61,6 +61,14 @@ export function toRupiah(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+/** Extract a merchant transaction ID when the notification exposes one. */
+export function findTransactionId(packageName: string, rawText: string): string | null {
+  if (packageName !== 'com.bukalapak.mitra') return null;
+  // ID Mitra berbentuk INV-GR-<kode>. Segmen boleh mengandung '-' (mis. INV-GR-0006-3VTZ9),
+  // tapi tidak boleh diakhiri '-'. Pola harus identik dengan `parseTransactionId` di Parse.kt.
+  return rawText.match(/\b(INV-GR-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b/i)?.[1]?.toUpperCase() ?? null;
+}
+
 /** ParseAmount mengekstrak nominal (Rupiah bulat) dari teks notifikasi. */
 export function parseAmount(patterns: RegExp[], rawText: string): number {
   const n = findAmount(patterns, rawText);

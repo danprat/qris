@@ -4,7 +4,7 @@
 // supaya aplikasi Android yang sudah ada tidak perlu diubah.
 
 import gateways from './gateways.json';
-import { compilePatterns, findAmount, parseAmount, pickUniqueCode } from './notif';
+import { compilePatterns, findAmount, findTransactionId, parseAmount, pickUniqueCode } from './notif';
 import { all, allPatterns, patternsForPackage } from './catalog';
 import { decodeImage } from './decode';
 import { extractMerchantName, toDynamic, validateStatic } from './qris';
@@ -327,7 +327,14 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
     }
   }
 
-  let req: { package_name?: string; title?: string; text?: string; posted_at?: number; merchant_id?: number };
+  let req: {
+    package_name?: string;
+    title?: string;
+    text?: string;
+    posted_at?: number;
+    tx_id?: string | null;
+    merchant_id?: number;
+  };
   try {
     req = JSON.parse(new TextDecoder().decode(raw));
   } catch {
@@ -350,6 +357,7 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
   const res: Record<string, unknown> = {
     package_name: req.package_name,
     posted_at: req.posted_at,
+    tx_id: null,
     matched: false,
     amount: null,
     charge_id: null,
@@ -370,6 +378,9 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
 
   let amount: number | null = null;
   let chargeID: number | null = null;
+  const bodyText = `${req.title ?? ''} ${req.text ?? ''}`;
+  const txID = typeof req.tx_id === 'string' && req.tx_id.trim() ? req.tx_id.trim().toUpperCase() : findTransactionId(req.package_name ?? '', bodyText);
+  res.tx_id = txID;
 
   // Pola yang dipakai adalah pola gateway pemilik `package_name`, bukan gabungan semuanya.
   // Kalau tidak, notifikasi Mitra Bukalapak bisa "terbaca" oleh pola longgar gateway lain —
@@ -391,7 +402,7 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
   } else {
     // Nominal tak terbaca BUKAN error: notifikasi promo ikut terkirim dan harus dijawab 2xx,
     // kalau tidak aplikasi mengirim ulang selamanya.
-    amount = findAmount(own.patterns, `${req.title ?? ''} ${req.text ?? ''}`);
+    amount = findAmount(own.patterns, bodyText);
     if (amount === null) res.reason = 'nominal tidak ditemukan di notifikasi';
   }
 
@@ -418,6 +429,7 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
       text: req.text ?? '',
       // Pakai 0 (bukan `now`) saat invalid agar kiriman ulang tetap kena `notification_dedup`.
       posted_at: postedValid ? postedAt : 0,
+      tx_id: txID,
       amount,
       charge_id: chargeID,
       received_at: now,

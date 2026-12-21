@@ -31,6 +31,7 @@ export interface Notification {
   title: string;
   text: string;
   posted_at: number;
+  tx_id: string | null;
   amount: number | null;
   charge_id: number | null;
   received_at: number;
@@ -338,17 +339,17 @@ export async function matchCharge(
 export async function saveNotification(db: D1Database, n: Notification): Promise<void> {
   await db
     .prepare(
-      `INSERT OR IGNORE INTO notification (package_name, title, text, posted_at, amount, charge_id, received_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO notification (package_name, title, text, posted_at, tx_id, amount, charge_id, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .bind(n.package_name, n.title, n.text, n.posted_at, n.amount, n.charge_id, n.received_at)
+    .bind(n.package_name, n.title, n.text, n.posted_at, n.tx_id, n.amount, n.charge_id, n.received_at)
     .run();
 }
 
 export async function notifications(db: D1Database, limit: number): Promise<Notification[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, package_name, title, text, posted_at, amount, charge_id, received_at
+      `SELECT id, package_name, title, text, posted_at, tx_id, amount, charge_id, received_at
        FROM notification ORDER BY id DESC LIMIT ?`,
     )
     .bind(limit)
