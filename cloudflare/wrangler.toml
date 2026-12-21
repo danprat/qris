@@ -27,4 +27,4 @@ binding = "QRIS_IMAGES"
 bucket_name = "qris-images"
 
 [triggers]
-crons = ["*/1 * * * *", "0 20 * * *"] # Daily retention at 03:00 WIB
+crons = ["*/15 * * * *", "0 20 * * *"] # Expire tiap 15 menit; retensi harian 03:00 WIB

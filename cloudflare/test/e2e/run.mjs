@@ -275,6 +275,10 @@ async function main() {
 
   r = await admin(`/charges/${charge.id}`);
   check('tagihan menjadi paid', r.body.status === 'paid' && r.body.paid_at > 0, r.body);
+  check('GET /charges/{id} paid memakai Cache-Control immutable', /immutable/.test(r.headers.get('cache-control') || ''), r.headers.get('cache-control'));
+
+  r = await admin('/charges?limit=5&compact=1');
+  check('GET /charges?compact=1 tidak mengirim kolom payload', r.status === 200 && r.body.charges.length > 0 && r.body.charges[0].payload === undefined, r.body.charges?.[0]);
 
   r = await notify(note);
   check('kiriman ulang notifikasi tetap 200', r.status === 200, r.status);
@@ -284,6 +288,9 @@ async function main() {
 
   r = await notify({ package_name: 'id.dana', title: 'Promo', text: 'Diskon 50% hari ini, buruan!', posted_at: Date.now() });
   check('notifikasi promo dijawab 200 matched:false', r.status === 200 && r.body.matched === false && r.body.amount === null, r.body);
+  r = await admin('/notifications?limit=50');
+  const promoSaved = r.body.notifications.filter((n) => n.text === 'Diskon 50% hari ini, buruan!');
+  check('notifikasi promo tidak ditulis ke D1 secara default', promoSaved.length === 0, promoSaved.length);
 
   console.log('\npenjagaan notifikasi (integritas pembayaran)');
   // Package di luar katalog tidak boleh melunasi tagihan, walau nominalnya persis sama.
@@ -430,6 +437,14 @@ async function main() {
     { merchantId: 'abc' },
   );
   check('merchant_id tidak valid = 400', r.status === 400 && /merchant_id tidak valid/.test(r.body.error), r.body);
+
+  console.log('\nlazy expiry (bebaskan slot tanpa tunggu cron)');
+  r = await postJSON('/charges', { amount: 61000, unique_min: 777, unique_max: 777, expires_in_seconds: 1 }, { authorization: `Bearer ${apiKeyD}` });
+  const lazyFirst = r.body;
+  check('tagihan kode tetap (TTL 1s) dibuat', r.status === 200 && lazyFirst.amount === 61777, lazyFirst);
+  await new Promise((res) => setTimeout(res, 1200));
+  r = await postJSON('/charges', { amount: 61000, unique_min: 777, unique_max: 777 }, { authorization: `Bearer ${apiKeyD}` });
+  check('slot kode unik kedaluwarsa otomatis dibebaskan secara lazy', r.status === 200 && r.body.amount === 61777 && r.body.id !== lazyFirst.id, r.body);
 
   console.log('\ncron');
   const cronRes = await fetch(`${BASE}/cdn-cgi/handler/scheduled`, { method: 'POST' }).catch((e) => ({ status: 0, err: e.message }));

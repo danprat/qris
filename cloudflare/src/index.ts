@@ -11,6 +11,9 @@ import { extractMerchantName, toDynamic, validateStatic } from './qris';
 import {
   allowCharge,
   authenticateMerchant,
+  Charge,
+  ChargeExpired,
+  ChargePaid,
   charge as getCharge,
   charges as listCharges,
   expireDue,
@@ -38,6 +41,8 @@ export interface Env {
   NOTIFICATION_SECRET?: string;
   /** Wajib diisi di produksi: mengunci endpoint baca & endpoint mahal dari internet terbuka. */
   ADMIN_TOKEN?: string;
+  /** Default "0" (hemat D1 write): hanya simpan notifikasi bernominal; set "1" untuk debug promo/gateway baru. */
+  SAVE_UNMATCHED_NOTIFICATIONS?: string;
 }
 
 const MAX_JSON = 1 << 20; // 1 MB
@@ -58,8 +63,27 @@ const MAX_PATTERNS = 20;
 const MAX_PATTERN_LEN = 200;
 const MAX_PARSE_TEXT = 2_000;
 
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const json = (body: unknown, status = 200, extraHeaders?: Record<string, string>) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...extraHeaders },
+  });
+
+/**
+ * Cache in-memory di isolate Worker khusus tagihan berstatus final (paid/expired).
+ * Status final tidak pernah berubah lagi, sehingga polling ulang pada ID yang sama = 0 rows_read D1.
+ */
+const MAX_FINAL_CACHE = 500;
+const finalChargeCache = new Map<number, Charge>();
+
+function cacheFinalCharge(c: Charge): void {
+  if (c.status !== ChargePaid && c.status !== ChargeExpired) return;
+  if (finalChargeCache.size >= MAX_FINAL_CACHE) {
+    const oldest = finalChargeCache.keys().next().value;
+    if (oldest !== undefined) finalChargeCache.delete(oldest);
+  }
+  finalChargeCache.set(c.id, c);
+}
 
 const fail = (err: unknown, status = 400) =>
   json({ error: err instanceof Error ? err.message : String(err) }, status);
@@ -213,20 +237,35 @@ async function createCharge(r: Request, env: Env): Promise<Response> {
 
   const now = Date.now();
   const limit = num(env.CHARGE_RATE, 10);
-  if (!(await allowCharge(env.DB, key, now, limit, RATE_WINDOW_MS))) {
+  if (!(await allowCharge(env.DB, merchant.id, now, limit, RATE_WINDOW_MS))) {
     return json({ error: 'rate limit pembuatan charge tercapai' }, 429);
   }
 
-  await expireMerchantDue(env.DB, merchant.id, now);
-
   const caps = { total: num(env.PENDING_TOTAL, 100), perAmount: num(env.PENDING_PER_AMOUNT, 5) };
   const expiresAt = now + ttl * 1000;
-  let taken = await takenAmounts(env.DB, merchant.id, amount);
+  const minAmount = amount + min;
+  const maxAmount = amount + max;
+  let expiredCleaned = false;
+  let taken = await takenAmounts(env.DB, merchant.id, minAmount, maxAmount);
 
   // Kode unik bisa "kalah balapan" dengan request lain yang menyimpan nominal sama. Unique
   // index parsial menolaknya, lalu kita pilih kode lain — bukan mengembalikan tagihan kembar.
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const code = pickUniqueCode(amount, min, max, taken);
+  // `expireMerchantDue` hanya dipanggil lazy saat mentok cap/collision/exhausted (hemat 1 query pada 99% request).
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let code: number;
+    try {
+      code = pickUniqueCode(amount, min, max, taken);
+    } catch (err) {
+      if (!expiredCleaned) {
+        expiredCleaned = true;
+        const swept = await expireMerchantDue(env.DB, merchant.id, now);
+        if (swept > 0) {
+          taken = await takenAmounts(env.DB, merchant.id, minAmount, maxAmount);
+          continue;
+        }
+      }
+      throw err;
+    }
     const final = amount + code;
     const payload = toDynamic(merchant.payload, final);
     const result = await insertCharge(
@@ -257,9 +296,21 @@ async function createCharge(r: Request, env: Env): Promise<Response> {
       });
     }
     if (result.reason === 'cap') {
+      if (!expiredCleaned) {
+        expiredCleaned = true;
+        const swept = await expireMerchantDue(env.DB, merchant.id, now);
+        if (swept > 0) {
+          taken = await takenAmounts(env.DB, merchant.id, minAmount, maxAmount);
+          continue;
+        }
+      }
       return json({ error: 'batas pending payment tercapai' }, 429);
     }
-    taken = await takenAmounts(env.DB, merchant.id, amount);
+    if (!expiredCleaned) {
+      expiredCleaned = true;
+      await expireMerchantDue(env.DB, merchant.id, now);
+    }
+    taken = await takenAmounts(env.DB, merchant.id, minAmount, maxAmount);
   }
   throw new Error('gagal memilih kode unik, coba lagi');
 }
@@ -347,23 +398,31 @@ async function handleNotification(r: Request, env: Env): Promise<Response> {
   if (amount !== null) {
     res.matched = true;
     res.amount = amount;
-    await expireDue(env.DB, now);
+    // `matchCharge` langsung memfilter `expires_at > now` pada covering partial index,
+    // sehingga tidak perlu `expireDue` UPDATE di setiap notifikasi masuk.
     chargeID = await matchCharge(env.DB, amount, now, scopedMerchant);
     if (chargeID !== null) {
       res.charge_id = chargeID;
       res.verified = true;
+      finalChargeCache.delete(chargeID);
     }
   }
 
-  await saveNotification(env.DB, {
-    package_name: req.package_name ?? '',
-    title: req.title ?? '',
-    text: req.text ?? '',
-    posted_at: postedValid ? postedAt : now,
-    amount,
-    charge_id: chargeID,
-    received_at: now,
-  });
+  // Hemat kuota rows_written D1 Free: default hanya simpan notifikasi yang bernominal.
+  // Set SAVE_UNMATCHED_NOTIFICATIONS="1" bila butuh melacak teks promo/gateway baru di dashboard.
+  const saveAll = env.SAVE_UNMATCHED_NOTIFICATIONS === '1' || env.SAVE_UNMATCHED_NOTIFICATIONS === 'true';
+  if (amount !== null || saveAll) {
+    await saveNotification(env.DB, {
+      package_name: req.package_name ?? '',
+      title: req.title ?? '',
+      text: req.text ?? '',
+      // Pakai 0 (bukan `now`) saat invalid agar kiriman ulang tetap kena `notification_dedup`.
+      posted_at: postedValid ? postedAt : 0,
+      amount,
+      charge_id: chargeID,
+      received_at: now,
+    });
+  }
 
   return json(res);
 }
@@ -486,16 +545,27 @@ export default {
       if (p === '/charges' && method === 'GET') {
         const denied = requireAdmin(r, env);
         if (denied) return denied;
-        return json({ charges: await listCharges(env.DB, limitParam(url, 50, 500)) });
+        const compact = url.searchParams.get('compact') === '1';
+        return json({ charges: await listCharges(env.DB, limitParam(url, 50, 500), Date.now(), compact) });
       }
       if (p.startsWith('/charges/') && method === 'GET') {
         const denied = requireAdmin(r, env);
         if (denied) return denied;
         const id = Number(p.slice('/charges/'.length));
         if (!Number.isInteger(id) || id <= 0) throw new Error('id tagihan tidak valid');
-        const c = await getCharge(env.DB, id);
+        const cached = finalChargeCache.get(id);
+        if (cached) {
+          return json(cached, 200, { 'cache-control': 'private, max-age=86400, immutable' });
+        }
+        const now = Date.now();
+        const c = await getCharge(env.DB, id, now);
         if (!c) return json({ error: 'tagihan tidak ditemukan' }, 404);
-        return json(c);
+        if (c.status === ChargePaid || c.status === ChargeExpired) {
+          cacheFinalCharge(c);
+          return json(c, 200, { 'cache-control': 'private, max-age=86400, immutable' });
+        }
+        const maxAge = Math.max(0, Math.min(2, Math.floor((c.expires_at - now) / 1000)));
+        return json(c, 200, { 'cache-control': maxAge > 0 ? `private, max-age=${maxAge}` : 'no-store' });
       }
 
       if (p === '/notification' && method === 'POST') return await handleNotification(r, env);
@@ -516,21 +586,29 @@ export default {
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
     const now = Date.now();
     if (event.cron === '0 20 * * *') {
+      const expired = await expireDue(env.DB, now);
       const pruned = await prune(env.DB, now);
-      await env.DB.prepare('UPDATE cron_run SET pruned_notifications = ? WHERE id = 1').bind(pruned.notifications).run();
+      await env.DB
+        .prepare(
+          `INSERT INTO cron_run (id, ran_at, expired, pruned_notifications) VALUES (1, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             ran_at = excluded.ran_at,
+             expired = excluded.expired,
+             pruned_notifications = excluded.pruned_notifications`,
+        )
+        .bind(now, expired, pruned.notifications)
+        .run();
       return;
     }
-    const expired = await env.DB
-      .prepare('UPDATE charge SET status = ? WHERE status = ? AND expires_at < ?')
-      .bind('expired', 'pending', now)
-      .run();
-    await env.DB.prepare('DELETE FROM rate_hit WHERE at <= ?').bind(now - RATE_WINDOW_MS * 5).run();
-    // Heartbeat preserves the last daily retention count.
-    await env.DB
-      .prepare(
-        'INSERT INTO cron_run (id, ran_at, expired) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET ran_at = excluded.ran_at, expired = excluded.expired',
-      )
-      .bind(now, Number(expired.meta.changes ?? 0))
-      .run();
+    const expired = await expireDue(env.DB, now);
+    // Hanya tulis heartbeat `cron_run` saat ada perubahan agar idle tidak membakar kuota write harian.
+    if (expired > 0) {
+      await env.DB
+        .prepare(
+          'INSERT INTO cron_run (id, ran_at, expired) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET ran_at = excluded.ran_at, expired = excluded.expired',
+        )
+        .bind(now, expired)
+        .run();
+    }
   },
 };

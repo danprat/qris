@@ -7,11 +7,11 @@ aplikasi Android (`android-notification-listener`) dan dashboard yang sudah ada 
 | Komponen | Cloudflare | Padanan di server Go |
 |---|---|---|
 | HTTP API + dashboard | Worker (`src/index.ts`) | `net/http` mux |
-| Database | D1 (`merchant`, `charge`, `notification`, `rate_hit`) | SQLite `qris.db` |
+| Database | D1 (`merchant`, `charge`, `notification`, `rate_limit`) | SQLite `qris.db` |
 | Gambar QRIS | R2 bucket `QRIS_IMAGES` | folder `-qris-dir` |
-| Expire pending tiap menit | Cron Trigger | ticker `time.NewTicker(time.Minute)` |
+| Expire pending & retensi | Cron Trigger (`*/15` & harian `0 20`) + proyeksi real-time | ticker `time.NewTicker(time.Minute)` |
 | Decode QR dari gambar | `src/decode.ts` (jsQR + PNG/JPEG decoder) | `qrimage` (gozxing) |
-| Rate limit charge | tabel `rate_hit` di D1 (sliding window 1 menit) | map in-memory |
+| Rate limit charge | tabel `rate_limit` 1 baris/merchant di D1 (fixed window 1 menit) | map in-memory |
 | Dashboard | `public/index.html` (Workers Assets) | `dashboard.html` |
 
 ## Keamanan: `ADMIN_TOKEN`
@@ -74,7 +74,7 @@ dengan payload aslinya.
 | Swagger UI | https://qris-cloudflare.dany-dto.workers.dev/docs |
 | D1 | `qris` (`e7fb9b2c-3074-4e96-be6b-efc2784b22f4`, region APAC) |
 | R2 | `qris-images` |
-| Cron | `*/1 * * * *` (expire pending + bersihkan rate limit) |
+| Cron | `*/15 * * * *` (expire pending) + `0 20 * * *` (retensi harian 03:00 WIB) |
 
 ## Prasyarat
 
@@ -219,17 +219,20 @@ tetap berlaku (aman untuk deployment satu merchant).
 
 - `PENDING_TOTAL` (100), `PENDING_PER_AMOUNT` (5), dan `CHARGE_RATE` (10/menit) diatur di
   `[vars]` `wrangler.toml`.
-- Cron Trigger `*/1 * * * *` menandai tagihan pending yang lewat waktu menjadi `expired` dan
-  membersihkan `rate_hit` lama. Setiap eksekusi menulis heartbeat ke tabel `cron_run`, jadi
-  kesehatan cron bisa dicek kapan saja:
+- Cron Trigger `*/15 * * * *` menandai tagihan pending yang lewat waktu menjadi `expired`,
+  dan cron harian `0 20 * * *` (03:00 WIB) menjalankan retensi bertahap. Status `expired`
+  tetap akurat secara real-time di `GET /charges` dan `POST /notification` tanpa menunggu cron.
+  Tabel `cron_run` hanya diperbarui saat ada tagihan yang di-expire atau pada cron harian
+  (menghemat kuota write D1 saat idle):
 
   ```bash
   npx wrangler d1 execute qris --remote \
-    --command "SELECT ran_at, expired, (strftime('%s','now')*1000 - ran_at)/1000 AS age_seconds FROM cron_run"
+    --command "SELECT ran_at, expired, pruned_notifications, (strftime('%s','now')*1000 - ran_at)/1000 AS age_seconds FROM cron_run"
   ```
 
-  `age_seconds` harus < 90 pada Worker yang sehat. Kolom `expired` dan `pruned_notifications`
-  menunjukkan berapa baris yang dirapikan pada eksekusi terakhir.
+- Default `SAVE_UNMATCHED_NOTIFICATIONS` kosong/mati agar notifikasi promo atau paket asing
+  tidak menghabiskan kuota `rows_written` D1. Set `SAVE_UNMATCHED_NOTIFICATIONS = "1"` sementara
+  bila perlu melacak notifikasi non-nominal di dashboard.
 - `NOTIFICATION_SECRET` kosong = tanda tangan `X-Signature` **tidak** diperiksa (sama seperti
   `-secret` kosong di server Go). Isi secret ini di produksi.
 - Rate limit memakai D1 supaya konsisten antar-isolate (bukan per-isolate seperti server Go).

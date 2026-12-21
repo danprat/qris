@@ -185,7 +185,7 @@ async function main() {
   console.log(`\n== ${pass} lolos, ${failures.length} gagal ==`);
   console.log(`\nbersihkan data uji (jalankan dari cloudflare/):`);
   console.log(
-    `  npx wrangler d1 execute qris --remote --command "DELETE FROM notification WHERE received_at >= ${STARTED_AT}; DELETE FROM charge WHERE merchant_id=${merchantId}; DELETE FROM merchant WHERE id=${merchantId}; DELETE FROM rate_hit;"`,
+    `  npx wrangler d1 execute qris --remote --command "DELETE FROM notification WHERE received_at >= ${STARTED_AT}; DELETE FROM charge WHERE merchant_id=${merchantId}; DELETE FROM merchant WHERE id=${merchantId}; DELETE FROM rate_limit WHERE merchant_id=${merchantId};"`,
   );
   console.log(`  npx wrangler r2 object delete "qris-images/${imageFile}" --remote`);
 

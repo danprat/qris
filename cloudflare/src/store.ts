@@ -38,6 +38,16 @@ export interface Notification {
 
 const CHARGE_COLS =
   'id, merchant_id, base_amount, unique_code, amount, payload, status, created_at, expires_at, paid_at';
+const CHARGE_COMPACT_COLS =
+  'id, merchant_id, base_amount, unique_code, amount, status, created_at, expires_at, paid_at';
+
+/** Proyeksi status expired secara real-time saat dibaca (0 write D1, akurat tanpa tunggu cron). */
+export function withEffectiveStatus<T extends { status: string; expires_at: number }>(c: T, now = Date.now()): T {
+  if (c.status === ChargePending && c.expires_at <= now) {
+    return { ...c, status: ChargeExpired };
+  }
+  return c;
+}
 
 export async function hashAPIKey(key: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
@@ -118,19 +128,28 @@ export async function merchants(db: D1Database): Promise<Merchant[]> {
   return results ?? [];
 }
 
-export async function expireMerchantDue(db: D1Database, merchantID: number, now: number): Promise<void> {
-  await db
-    .prepare('UPDATE charge SET status = ? WHERE merchant_id = ? AND status = ? AND expires_at <= ?')
-    .bind(ChargeExpired, merchantID, ChargePending, now)
+export async function expireMerchantDue(db: D1Database, merchantID: number, now: number): Promise<number> {
+  // Literal `status = 'pending'` wajib agar SQLite memakai partial index `charge_pending_expires`.
+  // Unary `+merchant_id` menjaga planner memilih `expires_at <= ?` lebih dulu (0 baris discan bila tak ada yang kedaluwarsa).
+  const res = await db
+    .prepare("UPDATE charge SET status = 'expired' WHERE status = 'pending' AND expires_at <= ? AND +merchant_id = ?")
+    .bind(now, merchantID)
     .run();
+  return Number(res.meta.changes ?? 0);
 }
 
-
-/** Nominal tagihan yang masih pending, dipakai uniq.Pick supaya nominal tak pernah kembar. */
-export async function takenAmounts(db: D1Database, merchantID: number, base: number): Promise<number[]> {
+/** Nominal tagihan pending pada rentang [minAmount, maxAmount], memakai covering partial index. */
+export async function takenAmounts(
+  db: D1Database,
+  merchantID: number,
+  minAmount: number,
+  maxAmount: number,
+): Promise<number[]> {
   const { results } = await db
-    .prepare('SELECT amount FROM charge WHERE merchant_id = ? AND status = ? AND amount >= ?')
-    .bind(merchantID, ChargePending, base)
+    .prepare(
+      "SELECT amount FROM charge WHERE merchant_id = ? AND status = 'pending' AND amount >= ? AND amount <= ?",
+    )
+    .bind(merchantID, minAmount, maxAmount)
     .all<{ amount: number }>();
   return (results ?? []).map((r) => Number(r.amount));
 }
@@ -140,9 +159,8 @@ export type InsertChargeResult = { ok: true; id: number } | { ok: false; reason:
 /**
  * Menyimpan tagihan dengan dua penjagaan yang ATOMIK di dalam satu statement:
  *
- *  1. Batas pending (total & per nominal dasar) diperiksa di klausa WHERE, bukan lewat
- *     SELECT terpisah. Dulu delapan request bersamaan bisa menembus batas 5 karena semuanya
- *     membaca hitungan yang sama sebelum ada yang INSERT.
+ *  1. Batas pending (total & per nominal dasar) diperiksa di klausa WHERE dengan literal
+ *     `status = 'pending'` agar SQLite memakai covering partial index `charge_pending_base`.
  *  2. Nominal final yang sudah dipakai tagihan pending lain ditolak oleh unique index parsial
  *     (migrasi 0004). Pemanggil lalu mencoba kode unik lain — reason 'collision'.
  */
@@ -155,9 +173,9 @@ export async function insertCharge(
     const res = await db
       .prepare(
         `INSERT INTO charge (merchant_id, base_amount, unique_code, amount, payload, status, created_at, expires_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?
-          WHERE (SELECT COUNT(*) FROM charge WHERE merchant_id = ? AND status = ?) < ?
-            AND (SELECT COUNT(*) FROM charge WHERE merchant_id = ? AND base_amount = ? AND status = ?) < ?`,
+         SELECT ?, ?, ?, ?, ?, 'pending', ?, ?
+          WHERE (SELECT COUNT(*) FROM charge WHERE merchant_id = ? AND status = 'pending') < ?
+            AND (SELECT COUNT(*) FROM charge WHERE merchant_id = ? AND base_amount = ? AND status = 'pending') < ?`,
       )
       .bind(
         c.merchant_id,
@@ -165,15 +183,12 @@ export async function insertCharge(
         c.unique_code,
         c.amount,
         c.payload,
-        ChargePending,
         c.created_at,
         c.expires_at,
         c.merchant_id,
-        ChargePending,
         caps.total,
         c.merchant_id,
         c.base_amount,
-        ChargePending,
         caps.perAmount,
       )
       .run();
@@ -188,49 +203,100 @@ export async function insertCharge(
 }
 
 /**
- * Retensi: notifikasi dan tagihan lama dibuang supaya D1 tidak tumbuh selamanya.
- * Dijalankan dari cron; batasnya sengaja longgar (tagihan 90 hari, notifikasi 30 hari).
+ * Retensi bertahap memakai kursor PK (`id ASC`):
+ * - Short-circuit 1 rows_read (0 write) bila baris tertua belum melewati batas retensi.
+ * - Dibatasi `batchLimit` per eksekusi harian agar lonjakan backlog tidak menghabiskan
+ *   kuota 100k rows_written D1 Free sekaligus.
  */
-export async function prune(db: D1Database, now: number, chargeDays = 90, notificationDays = 30): Promise<{ charges: number; notifications: number }> {
+export async function prune(
+  db: D1Database,
+  now: number,
+  chargeDays = 90,
+  notificationDays = 30,
+  batchLimit = 2000,
+): Promise<{ charges: number; notifications: number }> {
   const chargeCut = now - chargeDays * 86_400_000;
   const noteCut = now - notificationDays * 86_400_000;
-  const c = await db.prepare("DELETE FROM charge WHERE status != 'pending' AND created_at < ?").bind(chargeCut).run();
-  const n = await db.prepare('DELETE FROM notification WHERE posted_at < ?').bind(noteCut).run();
-  return { charges: Number(c.meta.changes ?? 0), notifications: Number(n.meta.changes ?? 0) };
+
+  let prunedCharges = 0;
+  const oldestCharge = await db
+    .prepare('SELECT id, created_at FROM charge ORDER BY id ASC LIMIT 1')
+    .first<{ id: number; created_at: number }>();
+  if (oldestCharge && Number(oldestCharge.created_at) < chargeCut) {
+    const { results } = await db
+      .prepare('SELECT id, created_at FROM charge ORDER BY id ASC LIMIT ?')
+      .bind(batchLimit)
+      .all<{ id: number; created_at: number }>();
+    let maxId = 0;
+    for (const row of results ?? []) {
+      if (Number(row.created_at) < chargeCut) maxId = Number(row.id);
+      else break;
+    }
+    if (maxId > 0) {
+      const c = await db
+        .prepare("DELETE FROM charge WHERE id <= ? AND status != 'pending' AND created_at < ?")
+        .bind(maxId, chargeCut)
+        .run();
+      prunedCharges = Number(c.meta.changes ?? 0);
+    }
+  }
+
+  let prunedNotes = 0;
+  const oldestNote = await db
+    .prepare('SELECT id, received_at FROM notification ORDER BY id ASC LIMIT 1')
+    .first<{ id: number; received_at: number }>();
+  if (oldestNote && Number(oldestNote.received_at) < noteCut) {
+    const { results } = await db
+      .prepare('SELECT id, received_at FROM notification ORDER BY id ASC LIMIT ?')
+      .bind(batchLimit)
+      .all<{ id: number; received_at: number }>();
+    let maxId = 0;
+    for (const row of results ?? []) {
+      if (Number(row.received_at) < noteCut) maxId = Number(row.id);
+      else break;
+    }
+    if (maxId > 0) {
+      const n = await db
+        .prepare('DELETE FROM notification WHERE id <= ? AND received_at < ?')
+        .bind(maxId, noteCut)
+        .run();
+      prunedNotes = Number(n.meta.changes ?? 0);
+    }
+  }
+
+  return { charges: prunedCharges, notifications: prunedNotes };
 }
 
-/** SaveNotification mengabaikan duplikat — pengiriman ulang harus tetap dijawab 2xx. */
-
-export async function charges(db: D1Database, limit: number): Promise<Charge[]> {
+export async function charges(db: D1Database, limit: number, now = Date.now(), compact = false): Promise<Charge[]> {
+  const cols = compact ? CHARGE_COMPACT_COLS : CHARGE_COLS;
   const { results } = await db
-    .prepare(`SELECT ${CHARGE_COLS} FROM charge ORDER BY created_at DESC LIMIT ?`)
+    .prepare(`SELECT ${cols} FROM charge ORDER BY id DESC LIMIT ?`)
     .bind(limit)
     .all<Charge>();
-  return results ?? [];
+  return (results ?? []).map((c) => withEffectiveStatus(c, now));
 }
 
-export async function charge(db: D1Database, id: number): Promise<Charge | null> {
-  return db.prepare(`SELECT ${CHARGE_COLS} FROM charge WHERE id = ?`).bind(id).first<Charge>();
+export async function charge(db: D1Database, id: number, now = Date.now()): Promise<Charge | null> {
+  const row = await db.prepare(`SELECT ${CHARGE_COLS} FROM charge WHERE id = ?`).bind(id).first<Charge>();
+  return row ? withEffectiveStatus(row, now) : null;
 }
 
 /** ExpireDue menandai tagihan pending yang sudah lewat waktu. */
-export async function expireDue(db: D1Database, now: number): Promise<void> {
-  await db
-    .prepare('UPDATE charge SET status = ? WHERE status = ? AND expires_at < ?')
-    .bind(ChargeExpired, ChargePending, now)
+export async function expireDue(db: D1Database, now: number): Promise<number> {
+  const res = await db
+    .prepare("UPDATE charge SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?")
+    .bind(now)
     .run();
+  return Number(res.meta.changes ?? 0);
 }
 
 /**
- * MatchCharge mencari tagihan pending bernominal PERSIS sama, yang paling lama menunggu
- * (FIFO), lalu menandainya lunas. Return null bila tidak ada yang cocok.
+ * MatchCharge mencari tagihan pending yang belum kedaluwarsa (`expires_at > now`) bernominal
+ * PERSIS sama, paling lama menunggu (FIFO), lalu menandainya lunas secara atomik.
  *
- * `merchantID` membatasi pencarian ke satu merchant. Tanpa itu, pencarian bersifat global —
- * dan notifikasi pembayaran tidak membawa identitas merchant, sehingga saat ada lebih dari satu
- * merchant bernominal sama, pembayaran untuk yang satu bisa melunasi tagihan yang lain.
- *
- * UPDATE ... WHERE id = (subselect) AND status = 'pending' membuat klaim tagihan tetap
- * atomik walau dua notifikasi kembar diproses bersamaan — yang kalah dapat changes = 0.
+ * Memakai literal `status = 'pending'` agar SQLite memakai covering partial index
+ * (`charge_pending_match` untuk global, `charge_pending_amount_unique` untuk scoped) tanpa
+ * TEMP B-TREE dan tanpa perlu menjalankan `expireDue` di setiap notifikasi.
  */
 export async function matchCharge(
   db: D1Database,
@@ -240,16 +306,24 @@ export async function matchCharge(
 ): Promise<number | null> {
   const sql =
     merchantID === null
-      ? `UPDATE charge SET status = ?, paid_at = ?
-          WHERE id = (SELECT id FROM charge WHERE status = ? AND amount = ? ORDER BY created_at ASC, id ASC LIMIT 1)
-            AND status = ?
+      ? `UPDATE charge SET status = 'paid', paid_at = ?
+          WHERE id = (
+            SELECT id FROM charge
+            WHERE status = 'pending' AND amount = ? AND expires_at > ?
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+          )
+            AND status = 'pending'
           RETURNING id`
-      : `UPDATE charge SET status = ?, paid_at = ?
-          WHERE id = (SELECT id FROM charge WHERE status = ? AND amount = ? AND merchant_id = ?
-                       ORDER BY created_at ASC, id ASC LIMIT 1)
-            AND status = ?
+      : `UPDATE charge SET status = 'paid', paid_at = ?
+          WHERE id = (
+            SELECT id FROM charge
+            WHERE status = 'pending' AND merchant_id = ? AND amount = ? AND expires_at > ?
+            LIMIT 1
+          )
+            AND status = 'pending'
           RETURNING id`;
-  const bound = merchantID === null ? [ChargePaid, now, ChargePending, amount, ChargePending] : [ChargePaid, now, ChargePending, amount, merchantID, ChargePending];
+  const bound = merchantID === null ? [now, amount, now] : [now, merchantID, amount, now];
   const { results } = await db
     .prepare(sql)
     .bind(...bound)
@@ -275,7 +349,7 @@ export async function notifications(db: D1Database, limit: number): Promise<Noti
   const { results } = await db
     .prepare(
       `SELECT id, package_name, title, text, posted_at, amount, charge_id, received_at
-       FROM notification ORDER BY posted_at DESC LIMIT ?`,
+       FROM notification ORDER BY id DESC LIMIT ?`,
     )
     .bind(limit)
     .all<Notification>();
@@ -283,31 +357,30 @@ export async function notifications(db: D1Database, limit: number): Promise<Noti
 }
 
 /**
- * Rate limit pembuatan charge per API key. Server Go menyimpannya di memori proses;
- * Worker berjalan di banyak isolate, jadi hitungannya disimpan di D1 (sliding window).
- */
-/**
- * Rate limit pembuatan charge per API key, sliding window 1 menit.
+ * Rate limit pembuatan charge per merchant, fixed window 1 menit, 1 baris per merchant
+ * (`WITHOUT ROWID`, 0 secondary index, 0 cleanup cron).
  *
- * Hitungannya dilakukan DI DALAM statement INSERT (klausa WHERE), bukan lewat
- * DELETE→SELECT→INSERT terpisah: burst paralel dulu bisa lolos karena semua request membaca
- * jumlah yang sama sebelum ada yang mencatat dirinya.
+ * Atomik dalam satu statement `INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING`:
+ * - 1 rows_read + 1 rows_written saat lolos (turun dari ~6 rows_written pada `rate_hit`)
+ * - 0 rows_written saat ditolak (429)
  */
 export async function allowCharge(
   db: D1Database,
-  key: string,
+  merchantID: number,
   now: number,
   limit: number,
   windowMs: number,
 ): Promise<boolean> {
-  const cut = now - windowMs;
-  await db.prepare('DELETE FROM rate_hit WHERE api_key = ? AND at <= ?').bind(key, cut).run();
-  const res = await db
+  const row = await db
     .prepare(
-      `INSERT INTO rate_hit (api_key, at)
-       SELECT ?, ? WHERE (SELECT COUNT(*) FROM rate_hit WHERE api_key = ? AND at > ?) < ?`,
+      `INSERT INTO rate_limit (merchant_id, window_start, count) VALUES (?, ?, 1)
+       ON CONFLICT(merchant_id) DO UPDATE SET
+         count = CASE WHEN excluded.window_start - rate_limit.window_start >= ? THEN 1 ELSE rate_limit.count + 1 END,
+         window_start = CASE WHEN excluded.window_start - rate_limit.window_start >= ? THEN excluded.window_start ELSE rate_limit.window_start END
+       WHERE excluded.window_start - rate_limit.window_start >= ? OR rate_limit.count < ?
+       RETURNING count`,
     )
-    .bind(key, now, key, cut, limit)
-    .run();
-  return Number(res.meta.changes ?? 0) > 0;
+    .bind(merchantID, now, windowMs, windowMs, windowMs, limit)
+    .first<{ count: number }>();
+  return row !== null;
 }
